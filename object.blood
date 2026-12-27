@@ -51,7 +51,8 @@ pub struct ObjectLink {
 pub struct ObjectInfo {
     pub meta: ObjectMeta,
     pub bucket: str,
-    /// Changes whenever the data is replaced or renamed.
+    /// Changes whenever the data is replaced or renamed. Two names with the same id share their data;
+    /// see [[ObjectStore.delete]].
     pub id: str,
     pub size: u64,
     pub chunks: u64,
@@ -337,6 +338,11 @@ priv fn mark_deleted(js: JetStream, info: ObjectInfo, retries: u64) needs { std.
 }
 
 /// Deletes an object. If this fails, deleting it again also removes what is left of its data.
+///
+/// Other clients, such as the one for Go, rename without copying the data. If that is interrupted,
+/// two names share it, which shows as the same [[ObjectInfo.id]]. Deleting, renaming or replacing
+/// either one then destroys the data of the other. To keep it, first store it under a third name with
+/// [[ObjectStore.put]], then delete both.
 pub fn ObjectStore.delete(s: ObjectStore, name: str) needs { std.sys.Clock } fails { Error } {
     let id: str = ""
     change(s.js) { => try {
@@ -352,8 +358,9 @@ pub fn ObjectStore.delete(s: ObjectStore, name: str) needs { std.sys.Clock } fai
 /// Changes name, description, headers and metadata of an object, not its data.
 ///
 /// A new name means copying the data, which takes time and space, and then deleting the object with
-/// the old name. If that is interrupted, both may be there, each complete; delete one of them. Fails
-/// if there is an object with the new name.
+/// the old name. If that is interrupted, both may be there, each complete. Delete one of them, but only
+/// if their [[ObjectInfo.id]]s differ: with the same id they come from another client and share their
+/// data, see [[ObjectStore.delete]]. Fails if there is an object with the new name.
 pub fn ObjectStore.update_meta(s: ObjectStore, name: str, meta: ObjectMeta) needs { std.sys.Clock } fails { Error } {
     change(s.js) { =>
         if meta.name != name {
