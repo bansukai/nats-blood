@@ -139,6 +139,7 @@ let data = files.get("report")?
   delivers what is there, then `Update.CaughtUp`, then every change.
 - **Objects** can have any size. `start_put` and `open` handle them piece by piece, and reading
   checks the data against its hash. There are links, descriptions, `list`, `watch` and `seal`.
+  Whoever may write to a bucket can also destroy what others keep there, so give strangers their own.
 - **Lifetimes of single keys** need `limit_marker_ttl` on the bucket, and can't be shorter than it if
   the bucket keeps more than one revision.
 

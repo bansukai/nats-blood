@@ -111,9 +111,8 @@ priv fn objects(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock, std.sy
     assert (try store.info("big file.bin")) is .Err(_)
     store.delete("renamed")?
     assert (try store.info("renamed")) is .Err(_) && store.info("renamed", true)?.deleted
-    // Both names of the renamed object count as deleted.
     let names = [i.meta.name.clone() for i in store.list()?]
-    assert names == ["empty", "alias"] && store.list(true)?.len() == 4
+    assert names == ["empty", "alias"] && store.list(true)?.len() == 3
     say("ok links, names, deletion, list")
 
     let path = "/tmp/blood-nats-object-${std.sys.Clock.now()}"

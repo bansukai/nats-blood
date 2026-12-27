@@ -102,14 +102,16 @@ priv linear struct State {
     waiters: std.SlotMap<Waiter>,
     inbox: str,
     inbox_ready: bool,
-    /// Callers with a time limit that wait for room. They go before those without.
+    /// Callers with a time limit that wait for room. See `enqueue`.
     hurrying: u64,
+    /// Bytes that others queued while those waited, less what they queued themselves.
+    ahead: i64,
     /// Handed out by [[Conn.new_inbox]].
     inboxes: u64,
     /// Makes inbox names that nobody can guess from others.
     secret: [u8; 32],
     /// Pins that [[JetStream.fetch]] holds, by stream, consumer and group.
-    pins: Map<str, str>,
+    pins: Map<str, Pin>,
     pings: u64,
     pongs: u64,
     stats: Stats,
@@ -139,6 +141,8 @@ pub struct Subscription {
 // Queueing work
 
 priv const NO_LIMIT: u64 = std.u64.MAX
+priv const PAUSE_NS: u64 = 10_000_000
+priv const MOST_PAUSES: u64 = 10
 
 priv fn wake(st: State) {
     if st.waker is .Some(w) { w.wake() }
@@ -157,6 +161,9 @@ priv fn lost_reason(c: Conn) -> Error {
 /// Runs `write` on the output buffer once there is room. The I/O task only needs waking when the
 /// buffer was empty: otherwise it already knows there is work. Waits up to `limit` nanoseconds, or
 /// without end if that is `NO_LIMIT`, and returns how much of that is left.
+///
+/// Callers with a limit look for room more often. While any of them wait, the others only get as
+/// many bytes in as they do, but don't stand back for longer than `MOST_PAUSES`.
 priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> from { write }) -> u64 fails { Error } {
     let hurrying = false
     defer {
@@ -168,6 +175,7 @@ priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> fro
     }
     let left = limit
     let step: u64 = 1_000_000
+    let pauses: u64 = 0
     loop {
         let queued: Result<bool, Error> = c.state.with { mut st => {
             let full = st.tx.len() >= c.max_queued && !st.tx.is_empty()
@@ -177,15 +185,21 @@ priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> fro
                 .Err(.Closed)
             } else if full && !st.online {
                 .Err(.Disconnected)
-            } else if full || (st.online && st.hurrying > 0 && !hurrying) {
+            } else if full || (st.online && st.hurrying > 0 && !hurrying && (limit != NO_LIMIT || (st.ahead > 0 && pauses < MOST_PAUSES))) {
                 if limit != NO_LIMIT && !hurrying {
                     hurrying = true
+                    if st.hurrying == 0 { st.ahead = 0 }
                     st.hurrying += 1
                 }
                 .Ok(false)
             } else {
                 let idle = st.tx.is_empty()
+                let before = st.tx.len()
                 let wrote = write(mut st)
+                if st.hurrying > 0 {
+                    let n = (st.tx.len() - before).to_i64()
+                    st.ahead += if limit == NO_LIMIT { n } else { 0 - n }
+                }
                 if idle { wake(st) }
                 match move wrote { .Ok(_) => .Ok(true), .Err(err) => .Err(err) }
             }
@@ -194,7 +208,7 @@ priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> fro
         // Several publishers may be waiting for one signal, so look again soon in any case.
         // In a cancelled task the wait returns at once, so give up instead of spinning.
         if limit == NO_LIMIT {
-            let _ = c.room.recv_timeout(10_000_000)
+            if c.room.recv_timeout(PAUSE_NS) is .Err(_) { pauses += 1 }
         } else {
             if left == 0 { fail .Timeout("too much is queued") }
             let wait = std.num.min<u64>(step, left)

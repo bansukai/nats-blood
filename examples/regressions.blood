@@ -97,40 +97,39 @@ priv fn sub_limit(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { n
     made?
 }
 
-priv fn encoded(text: str) -> str { std.enc.base64_str(text, .Url) }
-
-/// Leaves an object as a rename does that breaks off before the last step.
-priv fn half_rename(js: nats.JetStream, from: str, to: str) needs { std.sys.Clock } fails { nats.Error } {
-    let old = js.get_msg("OBJ_blood_f", .LastOf("$$O.blood_f.M.${encoded(from)}"))?.text() ?? ""
-    let _ = js.publish("$$O.blood_f.M.${encoded(from)}", old, nats.StoreOptions { headers: [nats.Header { name: "Nats-Rollup", value: "sub" }, nats.Header { name: "Blood-Renamed", value: encoded(to) }] })?
-    let new = old.replace("\"name\":\"$from\"", "\"name\":\"$to\"")
-    let _ = js.publish("$$O.blood_f.M.${encoded(to)}", new, nats.StoreOptions { headers: [nats.Header { name: "Nats-Rollup", value: "sub" }, nats.Header { name: "Blood-Renamed", value: encoded(from) }] })?
-}
-
-/// `c` may not purge. Renaming works all the same; two other renames were interrupted.
+/// `c` may not purge, so its renames break off before the last step.
 priv fn rename(c: nats.Conn, admin: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
     let ajs = admin.jetstream()
     let full = ajs.create_object_store(nats.ObjectStoreConfig { bucket: "blood_f" })?
-    let _ = full.put("a", "precious")?
-    let _ = full.put("c", "kept")?
-    let _ = full.put("e", "moved")?
     let js = c.jetstream(nats.JetStreamOptions { timeout: std.time.seconds(1) })
-    let limited = try js.object_store("blood_f")?.update_meta("e", nats.ObjectMeta { name: "f" })
-    let f = text_of(try full.get("f"))
-    full.delete("f")?
-    half_rename(ajs, "a", "b")?
-    half_rename(ajs, "c", "d")?
-    let names = [i.meta.name.clone() for i in full.list()?]
-    // One is renamed again, of the other the old name is deleted.
-    let again = try full.update_meta("a", nats.ObjectMeta { name: "b" })
+    let limited = js.object_store("blood_f")?
+    let broken: str = ""
+    for (from, to) in [("a", "b"), ("c", "d"), ("e", "f"), ("g", "h")] {
+        let _ = full.put(from, "data of $from")?
+        if (try limited.update_meta(from, nats.ObjectMeta { name: to.clone() })) is .Ok(_) { broken.push(" [renamed $from without the right to]") }
+    }
+    let names = std.text.join([i.meta.name.clone() for i in full.list()?], "")
+    // One is renamed again, of the others one name is deleted, twice, or replaced.
+    full.update_meta("a", nats.ObjectMeta { name: "b" })?
     full.delete("c")?
-    let b = text_of(try full.get("b"))
-    let d = text_of(try full.get("d"))
-    let after = [i.meta.name.clone() for i in full.list()?]
-    let chunks = full.status()?.stream.state.msgs - full.list(true)?.len()
+    full.delete("f")?
+    // Another client would purge the data that a deleted object names.
+    let live = full.info("e")?.id
+    if full.info("f", true)?.id == live { broken.push(" [deleted name still has the data]") }
+    full.delete("f")?
+    let _ = full.put("g", "news")?
+    let after: str = ""
+    for info in full.list()? {
+        after.push(info.meta.name)
+        let wanted: str = match info.meta.name.clone() { "b" => "data of a", "d" => "data of c", "e" => "data of e", "g" => "news", _ => "data of g" }
+        let got = text_of(try full.get(info.meta.name))
+        if got != wanted { broken.push(" ['${info.meta.name}' has '$got']") }
+    }
+    let gone = try full.info("a", true)
+    for name in ["b", "d", "e", "g", "h"] { full.delete(name)? }
+    let left = ajs.stream_info("OBJ_blood_f", nats.StreamInfoOptions { subjects: "$$O.blood_f.C.>" })?.state.subjects.len()
     ajs.delete_object_store("blood_f")?
-    let retry = if again is .Err(err) { "$err" } else { "success" }
-    verdict(limited is .Err(_) || f != "moved" || names.len() != 4 || chunks != 2 || b != "precious" || d != "kept" || after.len() != 2, "interrupted renames left $names; retry: $retry; now $after with '$b' and '$d'")
+    verdict(broken.len() > 0 || names.len() != 8 || after.len() != 5 || gone is .Ok(_) || left > 0, "interrupted renames left $names, then $after$broken; $left pieces of data without an object")
 }
 
 priv fn text_of(got: Result<Vec<u8>, nats.Error>) -> str {

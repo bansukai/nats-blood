@@ -329,7 +329,8 @@ pub fn KeyValue.purge(kv: KeyValue, key: str, options: DeleteOptions = DeleteOpt
 pub fn KeyValue.purge_deletes(kv: KeyValue, keep: std.time.Duration = std.time.seconds(1800)) needs { std.sys.Clock } fails { Error } {
     let limit = std.sys.Clock.wall().ns - keep.ns
     for e in snapshot(kv, [], WatchOptions {})? {
-        if e.op == .Put { continue }
+        // The server also keeps subjects that no key can have. As a filter, `>` would mean all keys.
+        if e.op == .Put || (try check_key(e.key, false)) is .Err(_) { continue }
         // Purging stops before a position, so anything written since is safe.
         let before = if e.created.ns <= limit { std.u64.saturating_add(e.revision, 1) } else { e.revision }
         // Position 1 has nothing before it, and to older servers it means no limit.
@@ -404,7 +405,7 @@ pub fn Watcher.stop(move w: Watcher) {
 }
 
 /// Waits for the next change. If the bucket is deleted, this waits until there is one
-/// with this name again, and goes on with everything in it.
+/// with this name again, and goes on with what is stored in it since.
 pub fn Watcher.next(mut w: Watcher) -> Update needs { std.sys.Clock } fails { Error } { watch_until(mut w, std.u64.MAX)? }
 
 /// Like [[Watcher.next]], but fails with `Timeout` if nothing happens in time.
