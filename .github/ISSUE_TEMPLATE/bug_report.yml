@@ -1,0 +1,50 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Please remove passwords, tokens and NKEY seeds from everything you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: Include the error or backtrace, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: How to reproduce it
+      description: The smallest program that shows it. If it only happens sometimes, how often?
+      render: rust
+    validations:
+      required: true
+  - type: input
+    id: library
+    attributes:
+      label: Version of this library
+      description: A version or commit
+    validations:
+      required: true
+  - type: input
+    id: blood
+    attributes:
+      label: Blood version
+      description: Output of `blood --version`
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: NATS server version
+      placeholder: "2.15"
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup
+      description: Operating system, and anything special such as a cluster, TLS, WebSocket, the kind of login or the stream settings.
+    validations:
+      required: false

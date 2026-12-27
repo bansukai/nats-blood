@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/bansukai/nats-blood/security/advisories/new
+    about: Please report vulnerabilities in private.
+  - name: Problem with Blood itself
+    url: https://github.com/anomalyco/blood/issues
+    about: Bugs in the language, its compiler, standard library or TLS package.
+  - name: Question about NATS
+    url: https://docs.nats.io
+    about: How NATS and its server work.
