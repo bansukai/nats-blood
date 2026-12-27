@@ -100,6 +100,8 @@ priv linear struct State {
     waiters: std.SlotMap<Waiter>,
     inbox: str,
     inbox_ready: bool,
+    /// Handed out by [[Conn.new_inbox]].
+    inboxes: u64,
     pings: u64,
     pongs: u64,
     stats: Stats,
@@ -350,9 +352,20 @@ priv fn end_routes(mut st: State) {
 /// Sends a request and waits for the first reply. Fails with `NoResponders` if nobody is
 /// listening, or `Timeout` if nobody answers in time. Any number of tasks can do this at once.
 pub fn Conn.request(c: Conn, subject: str, payload: [u8], timeout: std.time.Duration, headers: Vec<Header> = []) -> Msg fails { Error } {
+    let pending = c.start_request(subject, payload, headers)?
+    c.finish_request(move pending, timeout)?
+}
+
+/// A request whose reply is still to come. Finish it with [[Conn.finish_request]].
+pub struct PendingRequest {
+    priv answer: std.sync.Channel<Msg>,
+    priv key: std.SlotMap.Key<std.sync.Sink<Msg>>,
+}
+
+/// Sends a request without waiting, so that one task can have many under way.
+pub fn Conn.start_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header> = []) -> PendingRequest fails { Error } {
     check_subject(subject, false)?
     let answer = std.sync.Channel.new<Msg>(1)
-    defer std.sync.Channel.release(move answer)
     let added: Result<std.SlotMap.Key<std.sync.Sink<Msg>>, Error> = c.state.with { mut st => {
         if st.ended is .Some(err) { return .Err(err.clone()) }
         let idle = st.tx.is_empty()
@@ -372,7 +385,26 @@ pub fn Conn.request(c: Conn, subject: str, payload: [u8], timeout: std.time.Dura
             }
         }
     } }
-    let key = added?
+    match added {
+        .Ok(key) => PendingRequest { answer: move answer, key },
+        .Err(err) => {
+            std.sync.Channel.release(move answer)
+            fail err
+        }
+    }
+}
+
+/// Gives up on a request.
+pub fn Conn.abandon_request(c: Conn, move pending: PendingRequest) {
+    let PendingRequest { answer, key } = move pending
+    c.state.with { mut st => { if st.requests.remove(key) is .Some(sink) { sink.release() } } }
+    std.sync.Channel.release(move answer)
+}
+
+/// Waits for the reply to a request; see [[Conn.request]].
+pub fn Conn.finish_request(c: Conn, move pending: PendingRequest, timeout: std.time.Duration) -> Msg fails { Error } {
+    let PendingRequest { answer, key } = move pending
+    defer std.sync.Channel.release(move answer)
     match move answer.recv_timeout(nanos(timeout)) {
         .Ok(msg) => {
             if msg.status == 503 && msg.payload.len() == 0 { fail .NoResponders }
@@ -384,6 +416,15 @@ pub fn Conn.request(c: Conn, subject: str, payload: [u8], timeout: std.time.Dura
             fail .Timeout("no reply in time")
         }
     }
+}
+
+/// A subject nobody else uses, for receiving replies.
+pub fn Conn.new_inbox(c: Conn) -> str {
+    c.state.with { mut st => {
+        st.inboxes += 1
+        // Requests use a single token after the prefix, so these can't collide.
+        "${st.inbox}s.${st.inboxes}"
+    } }
 }
 
 // Looking at the connection

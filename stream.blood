@@ -1,0 +1,662 @@
+/// Streams: settings, management and reading single messages.
+namespace nats
+
+/// When messages leave a stream, besides its limits.
+@derive(Copy, Eq, Show)
+pub enum Retention {
+    /// Only when a limit is reached.
+    Limits,
+    /// When every consumer has acknowledged them.
+    Interest,
+    /// When any consumer has acknowledged them.
+    WorkQueue,
+}
+
+priv fn retention_text(v: Retention) -> str {
+    match v {
+        .Limits => "limits",
+        .Interest => "interest",
+        .WorkQueue => "workqueue",
+    }
+}
+
+priv fn read_retention(text: str) -> Retention {
+    match text {
+        "interest" => .Interest,
+        "workqueue" => .WorkQueue,
+        _ => .Limits,
+    }
+}
+
+/// What happens when a stream is full.
+@derive(Copy, Eq, Show)
+pub enum Discard {
+    /// Delete the oldest messages.
+    Old,
+    /// Refuse new messages.
+    New,
+}
+
+priv fn discard_text(v: Discard) -> str {
+    match v {
+        .Old => "old",
+        .New => "new",
+    }
+}
+
+priv fn read_discard(text: str) -> Discard {
+    match text {
+        "new" => .New,
+        _ => .Old,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Storage {
+    File,
+    Memory,
+}
+
+priv fn storage_text(v: Storage) -> str {
+    match v {
+        .File => "file",
+        .Memory => "memory",
+    }
+}
+
+priv fn read_storage(text: str) -> Storage {
+    match text {
+        "memory" => .Memory,
+        _ => .File,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None,
+    S2,
+}
+
+priv fn compression_text(v: Compression) -> str {
+    match v {
+        .None => "none",
+        .S2 => "s2",
+    }
+}
+
+priv fn read_compression(text: str) -> Compression {
+    match text {
+        "s2" => .S2,
+        _ => .None,
+    }
+}
+
+/// Which servers of a cluster may hold a stream.
+pub struct Placement {
+    pub cluster: str = "",
+    pub tags: Vec<str> = [],
+}
+
+/// Renames subjects: `source` is a pattern and `destination` may use its wildcards as `{{wildcard(1)}}`.
+pub struct SubjectTransform {
+    pub source: str,
+    pub destination: str,
+}
+
+/// Another stream to copy messages from.
+pub struct StreamSource {
+    pub name: str,
+    pub start_seq: u64 = 0,
+    pub start_time: Option<std.time.Timestamp> = .None,
+    pub filter_subject: str = "",
+    pub transforms: Vec<SubjectTransform> = [],
+    /// API prefix if the stream is in another account or domain, such as `$$JS.hub.API`.
+    pub api_prefix: str = "",
+    pub deliver_prefix: str = "",
+}
+
+/// Publishes stored messages again, for subscribers outside JetStream.
+pub struct Republish {
+    pub source: str = "",
+    pub destination: str,
+    pub headers_only: bool = false,
+}
+
+/// Settings of a stream. Limits of -1 mean none.
+pub struct StreamConfig {
+    pub name: str,
+    pub description: str = "",
+    /// Subjects to store. Empty means the stream's name, unless it is a mirror or has sources.
+    pub subjects: Vec<str> = [],
+    pub retention: Retention = .Limits,
+    pub storage: Storage = .File,
+    pub replicas: u64 = 1,
+    pub max_msgs: i64 = -1,
+    pub max_bytes: i64 = -1,
+    /// Delete messages older than this; zero keeps them.
+    pub max_age: std.time.Duration = std.time.seconds(0),
+    pub max_msgs_per_subject: i64 = -1,
+    pub max_msg_size: i64 = -1,
+    pub max_consumers: i64 = -1,
+    pub discard: Discard = .Old,
+    /// With `Discard.New`, also refuse messages for a full subject.
+    pub discard_new_per_subject: bool = false,
+    /// Don't confirm stored messages.
+    pub no_ack: bool = false,
+    /// How long message ids are remembered; zero for the server's two minutes.
+    pub duplicate_window: std.time.Duration = std.time.seconds(0),
+    pub compression: Compression = .None,
+    pub first_seq: u64 = 0,
+    pub placement: Option<Placement> = .None,
+    pub mirror: Option<StreamSource> = .None,
+    pub sources: Vec<StreamSource> = [],
+    pub subject_transform: Option<SubjectTransform> = .None,
+    pub republish: Option<Republish> = .None,
+    /// No more changes at all.
+    pub sealed: bool = false,
+    pub deny_delete: bool = false,
+    pub deny_purge: bool = false,
+    /// Let a message replace all earlier ones with the `Nats-Rollup` header.
+    pub allow_rollup: bool = false,
+    /// Let any replica answer reads of single messages.
+    pub allow_direct: bool = false,
+    pub mirror_direct: bool = false,
+    pub allow_msg_ttl: bool = false,
+    /// Leave a marker for this long when a subject's last message expires; zero for none.
+    pub delete_marker_ttl: std.time.Duration = std.time.seconds(0),
+    pub allow_counters: bool = false,
+    pub allow_atomic_publish: bool = false,
+    pub allow_batch_publish: bool = false,
+    pub allow_schedules: bool = false,
+    /// Write to disk in the background: faster, but a crash can lose confirmed messages.
+    pub async_persist: bool = false,
+    /// Limits for consumers that don't set their own.
+    pub consumer_inactive_threshold: std.time.Duration = std.time.seconds(0),
+    pub consumer_max_ack_pending: i64 = 0,
+    pub metadata: Map<str, str> = Map.new(),
+}
+
+priv fn transform_json(t: SubjectTransform) -> str {
+    let o = json_out()
+    put_raw(mut o, "src", quote(t.source))
+    put_raw(mut o, "dest", quote(t.destination))
+    json_end(o)
+}
+
+priv fn read_transform(n: std.json.DocNode) -> SubjectTransform {
+    SubjectTransform { source: get_str(n, "src"), destination: get_str(n, "dest") }
+}
+
+priv fn source_json(s: StreamSource) -> str {
+    let o = json_out()
+    put_raw(mut o, "name", quote(s.name))
+    put_u64(mut o, "opt_start_seq", s.start_seq)
+    put_time(mut o, "opt_start_time", s.start_time)
+    put_str(mut o, "filter_subject", s.filter_subject)
+    put_list(mut o, "subject_transforms", [transform_json(t) for t in s.transforms])
+    if s.api_prefix.len() > 0 {
+        let e = json_out()
+        put_raw(mut e, "api", quote(s.api_prefix))
+        put_raw(mut e, "deliver", quote(s.deliver_prefix))
+        put_raw(mut o, "external", json_end(e))
+    }
+    json_end(o)
+}
+
+priv fn read_source(n: std.json.DocNode) -> StreamSource {
+    let s = StreamSource {
+        name: get_str(n, "name"),
+        start_seq: get_u64(n, "opt_start_seq"),
+        start_time: get_time(n, "opt_start_time"),
+        filter_subject: get_str(n, "filter_subject"),
+    }
+    if n.get("subject_transforms") is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(t) { s.transforms.push(read_transform(t)) } }
+    }
+    if n.get("external") is .Some(e) {
+        s.api_prefix = get_str(e, "api")
+        s.deliver_prefix = get_str(e, "deliver")
+    }
+    s
+}
+
+priv fn stream_json(c: StreamConfig) -> str {
+    let o = json_out()
+    put_raw(mut o, "name", quote(c.name))
+    put_str(mut o, "description", c.description)
+    put_strs(mut o, "subjects", c.subjects)
+    put_raw(mut o, "retention", quote(retention_text(c.retention)))
+    put_raw(mut o, "storage", quote(storage_text(c.storage)))
+    put_raw(mut o, "num_replicas", "${c.replicas}")
+    put_raw(mut o, "max_msgs", "${c.max_msgs}")
+    put_raw(mut o, "max_bytes", "${c.max_bytes}")
+    put_raw(mut o, "max_age", "${c.max_age.ns}")
+    put_raw(mut o, "max_msgs_per_subject", "${c.max_msgs_per_subject}")
+    put_raw(mut o, "max_msg_size", "${c.max_msg_size}")
+    put_raw(mut o, "max_consumers", "${c.max_consumers}")
+    put_raw(mut o, "discard", quote(discard_text(c.discard)))
+    put_bool(mut o, "discard_new_per_subject", c.discard_new_per_subject)
+    put_bool(mut o, "no_ack", c.no_ack)
+    put_duration(mut o, "duplicate_window", c.duplicate_window)
+    put_raw(mut o, "compression", quote(compression_text(c.compression)))
+    put_u64(mut o, "first_seq", c.first_seq)
+    if c.placement is .Some(p) {
+        let j = json_out()
+        put_str(mut j, "cluster", p.cluster)
+        put_strs(mut j, "tags", p.tags)
+        put_raw(mut o, "placement", json_end(j))
+    }
+    if c.mirror is .Some(m) { put_raw(mut o, "mirror", source_json(m)) }
+    put_list(mut o, "sources", [source_json(s) for s in c.sources])
+    if c.subject_transform is .Some(t) { put_raw(mut o, "subject_transform", transform_json(t)) }
+    if c.republish is .Some(r) {
+        let j = json_out()
+        put_str(mut j, "src", r.source)
+        put_raw(mut j, "dest", quote(r.destination))
+        put_bool(mut j, "headers_only", r.headers_only)
+        put_raw(mut o, "republish", json_end(j))
+    }
+    put_bool(mut o, "sealed", c.sealed)
+    put_bool(mut o, "deny_delete", c.deny_delete)
+    put_bool(mut o, "deny_purge", c.deny_purge)
+    put_bool(mut o, "allow_rollup_hdrs", c.allow_rollup)
+    put_raw(mut o, "allow_direct", "${c.allow_direct}")
+    put_raw(mut o, "mirror_direct", "${c.mirror_direct}")
+    put_bool(mut o, "allow_msg_ttl", c.allow_msg_ttl)
+    put_duration(mut o, "subject_delete_marker_ttl", c.delete_marker_ttl)
+    put_bool(mut o, "allow_msg_counter", c.allow_counters)
+    put_bool(mut o, "allow_atomic", c.allow_atomic_publish)
+    put_bool(mut o, "allow_batched", c.allow_batch_publish)
+    put_bool(mut o, "allow_msg_schedules", c.allow_schedules)
+    if c.async_persist { put_raw(mut o, "persist_mode", "\"async\"") }
+    if c.consumer_inactive_threshold.ns != 0 || c.consumer_max_ack_pending != 0 {
+        let j = json_out()
+        put_duration(mut j, "inactive_threshold", c.consumer_inactive_threshold)
+        put_i64(mut j, "max_ack_pending", c.consumer_max_ack_pending)
+        put_raw(mut o, "consumer_limits", json_end(j))
+    }
+    put_map(mut o, "metadata", c.metadata)
+    json_end(o)
+}
+
+priv fn read_stream_config(n: std.json.DocNode) -> StreamConfig {
+    let c = StreamConfig {
+        name: get_str(n, "name"),
+        description: get_str(n, "description"),
+        subjects: get_strs(n, "subjects"),
+        retention: read_retention(get_str(n, "retention")),
+        storage: read_storage(get_str(n, "storage")),
+        replicas: get_u64(n, "num_replicas"),
+        max_msgs: get_i64(n, "max_msgs"),
+        max_bytes: get_i64(n, "max_bytes"),
+        max_age: get_duration(n, "max_age"),
+        max_msgs_per_subject: get_i64(n, "max_msgs_per_subject"),
+        max_msg_size: get_i64(n, "max_msg_size"),
+        max_consumers: get_i64(n, "max_consumers"),
+        discard: read_discard(get_str(n, "discard")),
+        discard_new_per_subject: get_bool(n, "discard_new_per_subject"),
+        no_ack: get_bool(n, "no_ack"),
+        duplicate_window: get_duration(n, "duplicate_window"),
+        compression: read_compression(get_str(n, "compression")),
+        first_seq: get_u64(n, "first_seq"),
+        sealed: get_bool(n, "sealed"),
+        deny_delete: get_bool(n, "deny_delete"),
+        deny_purge: get_bool(n, "deny_purge"),
+        allow_rollup: get_bool(n, "allow_rollup_hdrs"),
+        allow_direct: get_bool(n, "allow_direct"),
+        mirror_direct: get_bool(n, "mirror_direct"),
+        allow_msg_ttl: get_bool(n, "allow_msg_ttl"),
+        delete_marker_ttl: get_duration(n, "subject_delete_marker_ttl"),
+        allow_counters: get_bool(n, "allow_msg_counter"),
+        allow_atomic_publish: get_bool(n, "allow_atomic"),
+        allow_batch_publish: get_bool(n, "allow_batched"),
+        allow_schedules: get_bool(n, "allow_msg_schedules"),
+        async_persist: get_str(n, "persist_mode") == "async",
+        metadata: get_map(n, "metadata"),
+    }
+    if n.get("placement") is .Some(p) && p.is_object() {
+        c.placement = .Some(Placement { cluster: get_str(p, "cluster"), tags: get_strs(p, "tags") })
+    }
+    if n.get("mirror") is .Some(m) && m.is_object() { c.mirror = .Some(read_source(m)) }
+    if n.get("sources") is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(s) { c.sources.push(read_source(s)) } }
+    }
+    if n.get("subject_transform") is .Some(t) && t.is_object() { c.subject_transform = .Some(read_transform(t)) }
+    if n.get("republish") is .Some(r) && r.is_object() {
+        c.republish = .Some(Republish { source: get_str(r, "src"), destination: get_str(r, "dest"), headers_only: get_bool(r, "headers_only") })
+    }
+    if n.get("consumer_limits") is .Some(l) {
+        c.consumer_inactive_threshold = get_duration(l, "inactive_threshold")
+        c.consumer_max_ack_pending = get_i64(l, "max_ack_pending")
+    }
+    c
+}
+
+// State
+
+pub struct StreamState {
+    pub msgs: u64,
+    pub bytes: u64,
+    pub first_seq: u64,
+    pub first_time: Option<std.time.Timestamp>,
+    pub last_seq: u64,
+    pub last_time: Option<std.time.Timestamp>,
+    pub consumers: u64,
+    pub num_subjects: u64,
+    pub num_deleted: u64,
+    /// Deleted messages in between; only with `StreamInfoOptions.deleted`.
+    pub deleted: Vec<u64>,
+    /// Messages per subject; only with `StreamInfoOptions.subjects`.
+    pub subjects: Map<str, u64>,
+}
+
+/// One server of a stream's or consumer's cluster group.
+pub struct Peer {
+    pub name: str,
+    /// Up to date with the leader.
+    pub current: bool,
+    pub offline: bool,
+    pub lag: u64,
+    pub active: std.time.Duration,
+}
+
+pub struct ClusterInfo {
+    pub name: str,
+    pub leader: str,
+    /// The servers besides the leader.
+    pub replicas: Vec<Peer>,
+}
+
+/// Progress of copying from another stream.
+pub struct SourceInfo {
+    pub name: str,
+    pub lag: u64,
+    pub active: std.time.Duration,
+    pub error: str,
+}
+
+pub struct StreamInfo {
+    pub config: StreamConfig,
+    pub created: Option<std.time.Timestamp>,
+    pub state: StreamState,
+    pub domain: str,
+    pub cluster: Option<ClusterInfo>,
+    pub mirror: Option<SourceInfo>,
+    pub sources: Vec<SourceInfo>,
+}
+
+priv fn read_cluster(n: std.json.DocNode) -> Option<ClusterInfo> {
+    let .Some(c) = n.get("cluster") else { return .None }
+    if !c.is_object() { return .None }
+    let info = ClusterInfo { name: get_str(c, "name"), leader: get_str(c, "leader"), replicas: [] }
+    if c.get("replicas") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(p) = list.at(i) else { continue }
+            info.replicas.push(Peer {
+                name: get_str(p, "name"),
+                current: get_bool(p, "current"),
+                offline: get_bool(p, "offline"),
+                lag: get_u64(p, "lag"),
+                active: get_duration(p, "active"),
+            })
+        }
+    }
+    .Some(info)
+}
+
+priv fn read_source_info(n: std.json.DocNode) -> SourceInfo {
+    let info = SourceInfo { name: get_str(n, "name"), lag: get_u64(n, "lag"), active: get_duration(n, "active"), error: "" }
+    if n.get("error") is .Some(e) { info.error = get_str(e, "description") }
+    info
+}
+
+priv fn read_stream_info(n: std.json.DocNode) -> StreamInfo fails { Error } {
+    let .Some(config) = n.get("config") else { fail .Protocol("stream has no config") }
+    let .Some(s) = n.get("state") else { fail .Protocol("stream has no state") }
+    let info = StreamInfo {
+        config: read_stream_config(config),
+        created: get_time(n, "created"),
+        state: StreamState {
+            msgs: get_u64(s, "messages"),
+            bytes: get_u64(s, "bytes"),
+            first_seq: get_u64(s, "first_seq"),
+            first_time: get_time(s, "first_ts"),
+            last_seq: get_u64(s, "last_seq"),
+            last_time: get_time(s, "last_ts"),
+            consumers: get_u64(s, "consumer_count"),
+            num_subjects: get_u64(s, "num_subjects"),
+            num_deleted: get_u64(s, "num_deleted"),
+            deleted: get_u64s(s, "deleted"),
+            subjects: get_counts(s, "subjects"),
+        },
+        domain: get_str(n, "domain"),
+        cluster: read_cluster(n),
+        mirror: .None,
+        sources: [],
+    }
+    if n.get("mirror") is .Some(m) && m.is_object() { info.mirror = .Some(read_source_info(m)) }
+    if n.get("sources") is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(x) { info.sources.push(read_source_info(x)) } }
+    }
+    info
+}
+
+priv fn stream_reply(msg: Msg) -> StreamInfo fails { Error } { read_stream_info(parse_json(msg.payload)?.root())? }
+
+// Management
+
+/// Creates a stream. Succeeds if it already exists with the same settings.
+pub fn JetStream.create_stream(js: JetStream, config: StreamConfig) -> StreamInfo fails { Error } {
+    check_name(config.name, "stream")?
+    stream_reply(api(js, "STREAM.CREATE.${config.name}", stream_json(config))?)?
+}
+
+/// Changes a stream's settings. Start from [[JetStream.stream_info]], as all of them are replaced.
+pub fn JetStream.update_stream(js: JetStream, config: StreamConfig) -> StreamInfo fails { Error } {
+    check_name(config.name, "stream")?
+    stream_reply(api(js, "STREAM.UPDATE.${config.name}", stream_json(config))?)?
+}
+
+pub fn JetStream.create_or_update_stream(js: JetStream, config: StreamConfig) -> StreamInfo fails { Error } {
+    match move (try js.update_stream(config)) {
+        .Ok(info) => info,
+        .Err(err) => if err.is_not_found() { js.create_stream(config)? } else { fail err },
+    }
+}
+
+pub struct StreamInfoOptions {
+    /// List deleted messages.
+    pub deleted: bool = false,
+    /// Count messages of each subject that matches; `>` for all.
+    pub subjects: str = "",
+}
+
+pub fn JetStream.stream_info(js: JetStream, name: str, options: StreamInfoOptions = StreamInfoOptions {}) -> StreamInfo fails { Error } {
+    check_name(name, "stream")?
+    let subjects: Map<str, u64> = Map.new()
+    loop {
+        let o = json_out()
+        put_u64(mut o, "offset", subjects.len())
+        put_bool(mut o, "deleted_details", options.deleted)
+        put_str(mut o, "subjects_filter", options.subjects)
+        let msg = api(js, "STREAM.INFO.$name", json_end(o))?
+        let doc = parse_json(msg.payload)?
+        let info = read_stream_info(doc.root())?
+        let page = info.state.subjects.len()
+        info.state.subjects.for_each { k, v => subjects.insert(k.clone(), v) }
+        // Large streams answer in pages.
+        if page == 0 || subjects.len() >= get_u64(doc.root(), "total") {
+            info.state.subjects = move subjects
+            return info
+        }
+    }
+}
+
+pub fn JetStream.delete_stream(js: JetStream, name: str) fails { Error } {
+    check_name(name, "stream")?
+    let _ = api(js, "STREAM.DELETE.$name", "")?
+}
+
+pub struct PurgeOptions {
+    /// Only messages with this subject, which may use wildcards.
+    pub subject: str = "",
+    /// Only messages before this one.
+    pub before_seq: u64 = 0,
+    /// Leave this many of the newest messages. Not with `before_seq`.
+    pub keep: u64 = 0,
+}
+
+/// Deletes messages but not the stream. Returns how many.
+pub fn JetStream.purge_stream(js: JetStream, name: str, options: PurgeOptions = PurgeOptions {}) -> u64 fails { Error } {
+    check_name(name, "stream")?
+    let o = json_out()
+    put_str(mut o, "filter", options.subject)
+    put_u64(mut o, "seq", options.before_seq)
+    put_u64(mut o, "keep", options.keep)
+    let msg = api(js, "STREAM.PURGE.$name", json_end(o))?
+    get_u64(parse_json(msg.payload)?.root(), "purged")
+}
+
+/// Runs `each` for every item of a list that the server sends in pages.
+priv fn api_pages(js: JetStream, op: str, subject: str, key: str, each: (std.json.DocNode) -> Result<(), Error> from { each }) fails { Error } {
+    loop (offset: u64 = 0) {
+        let o = json_out()
+        put_raw(mut o, "offset", "$offset")
+        put_str(mut o, "subject", subject)
+        let msg = api(js, op, json_end(o))?
+        let doc = parse_json(msg.payload)?
+        let count: u64 = 0
+        if doc.root().get(key) is .Some(list) {
+            count = list.len()
+            for i in 0..count { if list.at(i) is .Some(item) { each(item)? } }
+        }
+        if count == 0 || offset + count >= get_u64(doc.root(), "total") { return }
+        continue(offset + count)
+    }
+}
+
+/// All streams, or those that store `subject`.
+pub fn JetStream.streams(js: JetStream, subject: str = "") -> Vec<StreamInfo> fails { Error } {
+    let out: Vec<StreamInfo> = []
+    api_pages(js, "STREAM.LIST", subject, "streams") { item =>
+        match move (try read_stream_info(item)) {
+            .Ok(info) => {
+                out.push(move info)
+                .Ok(())
+            }
+            .Err(err) => .Err(err),
+        }
+    }?
+    out
+}
+
+/// Names of all streams, or of those that store `subject`.
+pub fn JetStream.stream_names(js: JetStream, subject: str = "") -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    api_pages(js, "STREAM.NAMES", subject, "streams") { item => {
+        out.push(item.as_str() ?? "")
+        .Ok(())
+    } }?
+    out
+}
+
+/// Name of the stream that stores `subject`, or `.None`.
+pub fn JetStream.stream_for(js: JetStream, subject: str) -> Option<str> fails { Error } {
+    let names = js.stream_names(subject)?
+    if names.len() > 0 { .Some(names[0].clone()) } else { .None }
+}
+
+// Single messages
+
+/// A message read straight from a stream, without a consumer.
+@derive(Eq, Show)
+pub struct StoredMsg {
+    pub subject: str,
+    pub seq: u64,
+    pub headers: Vec<Header>,
+    pub payload: Vec<u8>,
+    pub time: std.time.Timestamp,
+}
+
+/// The payload as text.
+pub fn StoredMsg.text(m: StoredMsg) -> str fails { std.Malformed } { std.bytes.to_str(m.payload)? }
+
+/// The first header with this name, ignoring ASCII case.
+pub fn StoredMsg.header(m: StoredMsg, name: str) -> Option<str> { find_header(m.headers, name) }
+
+/// Which message to read.
+@derive(Eq, Show)
+pub enum Pick {
+    Seq(u64),
+    /// The newest one with this subject.
+    LastOf(str),
+    /// The first one with this subject, which may use wildcards, at or after this position.
+    NextOf { subject: str, seq: u64 },
+}
+
+/// Reads one message. With `direct`, any replica may answer: faster, but perhaps slightly behind.
+/// That needs `StreamConfig.allow_direct`.
+pub fn JetStream.get_msg(js: JetStream, stream: str, pick: Pick, direct: bool = false) -> StoredMsg fails { Error } {
+    check_name(stream, "stream")?
+    let o = json_out()
+    match pick {
+        .Seq(n) => put_raw(mut o, "seq", "$n"),
+        .LastOf(subject) => put_raw(mut o, "last_by_subj", quote(subject)),
+        .NextOf { subject, seq } => {
+            put_u64(mut o, "seq", seq)
+            put_raw(mut o, "next_by_subj", quote(subject))
+        }
+    }
+    if direct {
+        let msg = js.conn.request("${js.prefix}.DIRECT.GET.$stream", json_end(o), js.timeout)?
+        return read_direct(msg)?
+    }
+    let msg = api(js, "STREAM.MSG.GET.$stream", json_end(o))?
+    let doc = parse_json(msg.payload)?
+    let .Some(m) = doc.root().get("message") else { fail .Protocol("reply has no message") }
+    let headers: Vec<Header> = []
+    let block = unbase64(get_str(m, "hdrs"))?
+    if block.len() > 0 { headers = parse_headers(block)?.2 }
+    StoredMsg {
+        subject: get_str(m, "subject"),
+        seq: get_u64(m, "seq"),
+        headers,
+        payload: unbase64(get_str(m, "data"))?,
+        time: get_time(m, "time") ?? NO_TIME,
+    }
+}
+
+priv fn unbase64(text: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Error.Protocol("server sent invalid base64") }
+}
+
+/// Turns a direct reply, whose details are in headers, into the stored message.
+priv fn read_direct(msg: Msg) -> StoredMsg fails { Error } {
+    if msg.status == 404 { fail .Api { code: 404, err_code: 10037, description: "no message found" } }
+    if msg.status != 0 { fail .Api { code: msg.status, err_code: 0, description: msg.description.clone() } }
+    let headers: Vec<Header> = []
+    for h in msg.headers {
+        if !(h.name == "Nats-Stream" || h.name == "Nats-Sequence" || h.name == "Nats-Time-Stamp" || h.name == "Nats-Subject" || h.name == "Nats-Last-Sequence" || h.name == "Nats-Num-Pending") {
+            headers.push(h.clone())
+        }
+    }
+    let time: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(msg.header("Nats-Time-Stamp") ?? "")?) } catch {
+        std.Malformed { .. } => .None
+    }
+    StoredMsg {
+        subject: msg.header("Nats-Subject") ?? "",
+        seq: std.num.parse_u64(msg.header("Nats-Sequence") ?? "") ?? 0,
+        headers,
+        payload: msg.payload.clone(),
+        time: time ?? NO_TIME,
+    }
+}
+
+/// Deletes one message. With `erase`, its data is also overwritten on disk, which is slower.
+pub fn JetStream.delete_msg(js: JetStream, stream: str, seq: u64, erase: bool = false) fails { Error } {
+    check_name(stream, "stream")?
+    let o = json_out()
+    put_raw(mut o, "seq", "$seq")
+    put_bool(mut o, "no_erase", !erase)
+    let _ = api(js, "STREAM.MSG.DELETE.$stream", json_end(o))?
+}

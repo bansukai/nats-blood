@@ -23,6 +23,8 @@ pub struct Msg {
     pub headers: Vec<Header>,
     /// Status from the header line, such as 503 for no responders; 0 if absent.
     pub status: u64,
+    /// Explanation that came with the status.
+    pub description: str,
     pub payload: Vec<u8>,
     priv sid: u64,
 }
@@ -31,8 +33,10 @@ pub struct Msg {
 pub fn Msg.text(m: Msg) -> str fails { std.Malformed } { std.bytes.to_str(m.payload)? }
 
 /// The first header with this name, ignoring ASCII case.
-pub fn Msg.header(m: Msg, name: str) -> Option<str> {
-    for h in m.headers {
+pub fn Msg.header(m: Msg, name: str) -> Option<str> { find_header(m.headers, name) }
+
+priv fn find_header(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers {
         if std.bytes.eq_ignore_ascii_case(h.name, 0, h.name.len(), name) { return .Some(h.value.clone()) }
     }
     .None
@@ -277,8 +281,8 @@ priv fn words(line: [u8]) -> Vec<(u64, u64)> {
     out
 }
 
-/// Parses a header block, returning the status code and headers.
-priv fn parse_headers(block: [u8]) -> (u64, Vec<Header>) fails { Error } {
+/// Parses a header block, returning the status code, its description and the headers.
+priv fn parse_headers(block: [u8]) -> (u64, str, Vec<Header>) fails { Error } {
     let text = text_of(block)?
     if !text.starts_with(HEADER_VERSION) || !text.ends_with("\r\n\r\n") {
         fail Error.Protocol("malformed message headers")
@@ -286,14 +290,18 @@ priv fn parse_headers(block: [u8]) -> (u64, Vec<Header>) fails { Error } {
     let lines = text.split("\r\n")
     let status: u64 = 0
     let first = lines[0][HEADER_VERSION.len()..].trim()
-    if first.len() >= 3 { status = std.num.parse_u64(first[0..3]) ?? 0 }
+    let description: str = ""
+    if first.len() >= 3 {
+        status = std.num.parse_u64(first[0..3]) ?? 0
+        description = first[3..].trim()
+    }
     let headers: Vec<Header> = []
     for i in 1..lines.len() {
         if lines[i].len() == 0 { continue }
         let colon = lines[i].find(":") catch { _ => fail Error.Protocol("header has no colon") }
         headers.push(Header { name: lines[i][0..colon].clone(), value: lines[i][colon + 1..].trim() })
     }
-    (status, headers)
+    (status, description, headers)
 }
 
 /// Parses `MSG subject sid [reply] size` and `HMSG subject sid [reply] head_size size`, whose
@@ -311,10 +319,12 @@ priv fn parse_message(buf: [u8], line: [u8], w: Vec<(u64, u64)>, body: u64, has_
     if buf.len() < end + 2 { return .None }
     if buf[end] != '\r' || buf[end + 1] != '\n' { fail Error.Protocol("message has no line ending") }
     let status: u64 = 0
+    let description: str = ""
     let headers: Vec<Header> = []
     if has_headers {
-        let (code, parsed) = parse_headers(buf[body..body + head])?
+        let (code, text, parsed) = parse_headers(buf[body..body + head])?
         status = code
+        description = text
         headers = parsed
     }
     let msg = Msg {
@@ -322,6 +332,7 @@ priv fn parse_message(buf: [u8], line: [u8], w: Vec<(u64, u64)>, body: u64, has_
         reply: if n == 4 + sizes { text_of(line[w[3].0..w[3].1])? } else { "" },
         headers: move headers,
         status,
+        description,
         payload: buf[body + head..end].to_vec(),
         sid: number_of(line[w[2].0..w[2].1])?,
     }

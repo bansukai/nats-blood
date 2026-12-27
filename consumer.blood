@@ -1,0 +1,412 @@
+/// Consumers: settings and management. A consumer is the server's record of what one reader, or a
+/// group of them sharing work, has received.
+namespace nats
+
+/// Where in the stream a consumer starts.
+@derive(Copy, Eq, Show)
+pub enum DeliverPolicy {
+    All,
+    /// With the last message.
+    Last,
+    /// With messages stored from now on.
+    New,
+    /// At `start_seq`.
+    ByStartSequence,
+    /// At `start_time`.
+    ByStartTime,
+    /// With the last message of every subject.
+    LastPerSubject,
+}
+
+priv fn deliver_policy_text(v: DeliverPolicy) -> str {
+    match v {
+        .All => "all",
+        .Last => "last",
+        .New => "new",
+        .ByStartSequence => "by_start_sequence",
+        .ByStartTime => "by_start_time",
+        .LastPerSubject => "last_per_subject",
+    }
+}
+
+priv fn read_deliver_policy(text: str) -> DeliverPolicy {
+    match text {
+        "last" => .Last,
+        "new" => .New,
+        "by_start_sequence" => .ByStartSequence,
+        "by_start_time" => .ByStartTime,
+        "last_per_subject" => .LastPerSubject,
+        _ => .All,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AckPolicy {
+    /// Every message has to be acknowledged.
+    Explicit,
+    /// Acknowledging a message covers all before it.
+    All,
+    /// Delivered counts as done.
+    None,
+}
+
+priv fn ack_policy_text(v: AckPolicy) -> str {
+    match v {
+        .Explicit => "explicit",
+        .All => "all",
+        .None => "none",
+    }
+}
+
+priv fn read_ack_policy(text: str) -> AckPolicy {
+    match text {
+        "all" => .All,
+        "none" => .None,
+        _ => .Explicit,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayPolicy {
+    /// As fast as possible.
+    Instant,
+    /// With the pauses there were when the messages were stored.
+    Original,
+}
+
+priv fn replay_policy_text(v: ReplayPolicy) -> str {
+    match v {
+        .Instant => "instant",
+        .Original => "original",
+    }
+}
+
+priv fn read_replay_policy(text: str) -> ReplayPolicy {
+    match text {
+        "original" => .Original,
+        _ => .Instant,
+    }
+}
+
+/// How readers of a priority group share messages.
+@derive(Copy, Eq, Show)
+pub enum PriorityPolicy {
+    None,
+    /// Only readers whose `min_pending` or `min_ack_pending` is reached get messages.
+    Overflow,
+    /// One reader gets everything until it goes away.
+    PinnedClient,
+    /// Readers with a lower `priority` number go first.
+    Prioritized,
+}
+
+priv fn priority_policy_text(v: PriorityPolicy) -> str {
+    match v {
+        .None => "none",
+        .Overflow => "overflow",
+        .PinnedClient => "pinned_client",
+        .Prioritized => "prioritized",
+    }
+}
+
+priv fn read_priority_policy(text: str) -> PriorityPolicy {
+    match text {
+        "overflow" => .Overflow,
+        "pinned_client" => .PinnedClient,
+        "prioritized" => .Prioritized,
+        _ => .None,
+    }
+}
+
+/// Settings of a consumer. Zeros mean the server's defaults.
+pub struct ConsumerConfig {
+    /// Empty for a generated name.
+    pub name: str = "",
+    /// Keep the consumer when nobody uses it.
+    pub durable: bool = false,
+    pub description: str = "",
+    /// Only messages with these subjects, which may use wildcards. Empty for all.
+    pub filter_subjects: Vec<str> = [],
+    pub deliver: DeliverPolicy = .All,
+    pub start_seq: u64 = 0,
+    pub start_time: Option<std.time.Timestamp> = .None,
+    pub ack: AckPolicy = .Explicit,
+    /// Deliver a message again if it is not acknowledged within this time.
+    pub ack_wait: std.time.Duration = std.time.seconds(0),
+    /// Deliveries before giving up on a message.
+    pub max_deliver: i64 = 0,
+    /// Waits before each further delivery, instead of `ack_wait`.
+    pub backoff: Vec<std.time.Duration> = [],
+    /// Pause delivery while this many messages await an ack; -1 for no limit.
+    pub max_ack_pending: i64 = 0,
+    pub replay: ReplayPolicy = .Instant,
+    /// Leave out the payloads.
+    pub headers_only: bool = false,
+    /// Limits for a single pull request.
+    pub max_waiting: i64 = 0,
+    pub max_batch: i64 = 0,
+    pub max_expires: std.time.Duration = std.time.seconds(0),
+    pub max_bytes: i64 = 0,
+    /// Delete the consumer after this long without use.
+    pub inactive_threshold: std.time.Duration = std.time.seconds(0),
+    /// Zero for the same as the stream.
+    pub replicas: u64 = 0,
+    pub memory_storage: bool = false,
+    /// Percentage of acks to report as metrics, such as `50%`.
+    pub sample_frequency: str = "",
+    pub pause_until: Option<std.time.Timestamp> = .None,
+    pub priority: PriorityPolicy = .None,
+    pub priority_groups: Vec<str> = [],
+    /// How long a quiet pinned reader keeps its place.
+    pub pinned_ttl: std.time.Duration = std.time.seconds(0),
+    /// Makes this a push consumer, which sends messages to this subject; see [[JetStream.push]].
+    pub deliver_subject: str = "",
+    /// Queue group for readers of `deliver_subject`.
+    pub deliver_group: str = "",
+    /// For push consumers: have the server wait for slow readers, and prove it is alive this often.
+    pub flow_control: bool = false,
+    pub idle_heartbeat: std.time.Duration = std.time.seconds(0),
+    /// For push consumers: bits per second.
+    pub rate_limit: u64 = 0,
+    pub metadata: Map<str, str> = Map.new(),
+}
+
+priv fn consumer_json(c: ConsumerConfig) -> str {
+    let o = json_out()
+    put_str(mut o, "name", c.name)
+    if c.durable { put_raw(mut o, "durable_name", quote(c.name)) }
+    put_str(mut o, "description", c.description)
+    if c.filter_subjects.len() == 1 {
+        put_str(mut o, "filter_subject", c.filter_subjects[0])
+    } else {
+        put_strs(mut o, "filter_subjects", c.filter_subjects)
+    }
+    put_raw(mut o, "deliver_policy", quote(deliver_policy_text(c.deliver)))
+    put_u64(mut o, "opt_start_seq", c.start_seq)
+    put_time(mut o, "opt_start_time", c.start_time)
+    put_raw(mut o, "ack_policy", quote(ack_policy_text(c.ack)))
+    put_duration(mut o, "ack_wait", c.ack_wait)
+    put_i64(mut o, "max_deliver", c.max_deliver)
+    put_list(mut o, "backoff", ["${d.ns}" for d in c.backoff])
+    put_i64(mut o, "max_ack_pending", c.max_ack_pending)
+    put_raw(mut o, "replay_policy", quote(replay_policy_text(c.replay)))
+    put_bool(mut o, "headers_only", c.headers_only)
+    put_i64(mut o, "max_waiting", c.max_waiting)
+    put_i64(mut o, "max_batch", c.max_batch)
+    put_duration(mut o, "max_expires", c.max_expires)
+    put_i64(mut o, "max_bytes", c.max_bytes)
+    put_duration(mut o, "inactive_threshold", c.inactive_threshold)
+    put_raw(mut o, "num_replicas", "${c.replicas}")
+    put_bool(mut o, "mem_storage", c.memory_storage)
+    put_str(mut o, "sample_freq", c.sample_frequency)
+    put_time(mut o, "pause_until", c.pause_until)
+    if c.priority != .None { put_raw(mut o, "priority_policy", quote(priority_policy_text(c.priority))) }
+    put_strs(mut o, "priority_groups", c.priority_groups)
+    put_duration(mut o, "priority_timeout", c.pinned_ttl)
+    put_str(mut o, "deliver_subject", c.deliver_subject)
+    put_str(mut o, "deliver_group", c.deliver_group)
+    put_bool(mut o, "flow_control", c.flow_control)
+    put_duration(mut o, "idle_heartbeat", c.idle_heartbeat)
+    put_u64(mut o, "rate_limit_bps", c.rate_limit)
+    put_map(mut o, "metadata", c.metadata)
+    json_end(o)
+}
+
+priv fn read_consumer_config(n: std.json.DocNode) -> ConsumerConfig {
+    let c = ConsumerConfig {
+        name: get_str(n, "name"),
+        durable: get_str(n, "durable_name").len() > 0,
+        description: get_str(n, "description"),
+        filter_subjects: get_strs(n, "filter_subjects"),
+        deliver: read_deliver_policy(get_str(n, "deliver_policy")),
+        start_seq: get_u64(n, "opt_start_seq"),
+        start_time: get_time(n, "opt_start_time"),
+        ack: read_ack_policy(get_str(n, "ack_policy")),
+        ack_wait: get_duration(n, "ack_wait"),
+        max_deliver: get_i64(n, "max_deliver"),
+        max_ack_pending: get_i64(n, "max_ack_pending"),
+        replay: read_replay_policy(get_str(n, "replay_policy")),
+        headers_only: get_bool(n, "headers_only"),
+        max_waiting: get_i64(n, "max_waiting"),
+        max_batch: get_i64(n, "max_batch"),
+        max_expires: get_duration(n, "max_expires"),
+        max_bytes: get_i64(n, "max_bytes"),
+        inactive_threshold: get_duration(n, "inactive_threshold"),
+        replicas: get_u64(n, "num_replicas"),
+        memory_storage: get_bool(n, "mem_storage"),
+        sample_frequency: get_str(n, "sample_freq"),
+        pause_until: get_time(n, "pause_until"),
+        priority: read_priority_policy(get_str(n, "priority_policy")),
+        priority_groups: get_strs(n, "priority_groups"),
+        pinned_ttl: get_duration(n, "priority_timeout"),
+        deliver_subject: get_str(n, "deliver_subject"),
+        deliver_group: get_str(n, "deliver_group"),
+        flow_control: get_bool(n, "flow_control"),
+        idle_heartbeat: get_duration(n, "idle_heartbeat"),
+        rate_limit: get_u64(n, "rate_limit_bps"),
+        metadata: get_map(n, "metadata"),
+    }
+    if c.name.len() == 0 { c.name = get_str(n, "durable_name") }
+    let filter = get_str(n, "filter_subject")
+    if filter.len() > 0 { c.filter_subjects = [filter.clone()] }
+    if n.get("backoff") is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(d) { c.backoff.push(std.time.Duration { ns: d.as_i64() ?? 0 }) } }
+    }
+    c
+}
+
+/// How far a consumer is, counted in its own deliveries and in the stream.
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    pub consumer_seq: u64 = 0,
+    pub stream_seq: u64 = 0,
+}
+
+pub struct ConsumerInfo {
+    pub stream: str,
+    pub name: str,
+    pub created: Option<std.time.Timestamp>,
+    pub config: ConsumerConfig,
+    pub delivered: Progress,
+    /// Everything up to here is acknowledged.
+    pub ack_floor: Progress,
+    pub ack_pending: u64,
+    pub redelivered: u64,
+    /// Pull requests waiting for messages.
+    pub waiting: u64,
+    /// Matching messages not delivered yet.
+    pub pending: u64,
+    pub cluster: Option<ClusterInfo>,
+    pub paused: bool,
+    pub pause_remaining: std.time.Duration,
+    /// Whether somebody reads this push consumer.
+    pub push_bound: bool,
+}
+
+priv fn read_progress(n: std.json.DocNode, key: str) -> Progress {
+    let .Some(p) = n.get(key) else { return Progress {} }
+    Progress { consumer_seq: get_u64(p, "consumer_seq"), stream_seq: get_u64(p, "stream_seq") }
+}
+
+priv fn read_consumer_info(n: std.json.DocNode) -> ConsumerInfo fails { Error } {
+    let .Some(config) = n.get("config") else { fail .Protocol("consumer has no config") }
+    let info = ConsumerInfo {
+        stream: get_str(n, "stream_name"),
+        name: get_str(n, "name"),
+        created: get_time(n, "created"),
+        config: read_consumer_config(config),
+        delivered: read_progress(n, "delivered"),
+        ack_floor: read_progress(n, "ack_floor"),
+        ack_pending: get_u64(n, "num_ack_pending"),
+        redelivered: get_u64(n, "num_redelivered"),
+        waiting: get_u64(n, "num_waiting"),
+        pending: get_u64(n, "num_pending"),
+        cluster: read_cluster(n),
+        paused: get_bool(n, "paused"),
+        pause_remaining: get_duration(n, "pause_remaining"),
+        push_bound: get_bool(n, "push_bound"),
+    }
+    if info.config.name.len() == 0 { info.config.name = info.name.clone() }
+    info
+}
+
+priv fn consumer_reply(msg: Msg) -> ConsumerInfo fails { Error } { read_consumer_info(parse_json(msg.payload)?.root())? }
+
+priv fn check_consumer(stream: str, name: str) fails { Error } {
+    check_name(stream, "stream")?
+    check_name(name, "consumer")?
+}
+
+priv fn save_consumer(js: JetStream, stream: str, config: ConsumerConfig, action: str) -> ConsumerInfo fails { Error } {
+    let named = config.clone()
+    if named.name.len() == 0 {
+        if named.durable { fail .Invalid("a durable consumer needs a name") }
+        named.name = js.conn.new_inbox().replace("_INBOX.", "").replace(".", "_")
+    }
+    check_consumer(stream, named.name)?
+    // The server checks permissions against the filter when it is in the subject.
+    let filter: str = if named.filter_subjects.len() == 1 { ".${named.filter_subjects[0]}" } else { "" }
+    let o = json_out()
+    put_raw(mut o, "stream_name", quote(stream))
+    put_raw(mut o, "config", consumer_json(named))
+    put_raw(mut o, "action", quote(action))
+    consumer_reply(api(js, "CONSUMER.CREATE.$stream.${named.name}$filter", json_end(o))?)?
+}
+
+/// Creates a consumer. Succeeds if it already exists with the same settings.
+pub fn JetStream.create_consumer(js: JetStream, stream: str, config: ConsumerConfig) -> ConsumerInfo fails { Error } {
+    save_consumer(js, stream, config, "create")?
+}
+
+pub fn JetStream.update_consumer(js: JetStream, stream: str, config: ConsumerConfig) -> ConsumerInfo fails { Error } {
+    save_consumer(js, stream, config, "update")?
+}
+
+pub fn JetStream.create_or_update_consumer(js: JetStream, stream: str, config: ConsumerConfig) -> ConsumerInfo fails { Error } {
+    save_consumer(js, stream, config, "")?
+}
+
+pub fn JetStream.consumer_info(js: JetStream, stream: str, name: str) -> ConsumerInfo fails { Error } {
+    check_consumer(stream, name)?
+    consumer_reply(api(js, "CONSUMER.INFO.$stream.$name", "")?)?
+}
+
+pub fn JetStream.delete_consumer(js: JetStream, stream: str, name: str) fails { Error } {
+    check_consumer(stream, name)?
+    let _ = api(js, "CONSUMER.DELETE.$stream.$name", "")?
+}
+
+pub fn JetStream.consumers(js: JetStream, stream: str) -> Vec<ConsumerInfo> fails { Error } {
+    check_name(stream, "stream")?
+    let out: Vec<ConsumerInfo> = []
+    api_pages(js, "CONSUMER.LIST.$stream", "", "consumers") { item =>
+        match move (try read_consumer_info(item)) {
+            .Ok(info) => {
+                out.push(move info)
+                .Ok(())
+            }
+            .Err(err) => .Err(err),
+        }
+    }?
+    out
+}
+
+pub fn JetStream.consumer_names(js: JetStream, stream: str) -> Vec<str> fails { Error } {
+    check_name(stream, "stream")?
+    let out: Vec<str> = []
+    api_pages(js, "CONSUMER.NAMES.$stream", "", "consumers") { item => {
+        out.push(item.as_str() ?? "")
+        .Ok(())
+    } }?
+    out
+}
+
+/// Stops delivery until a time.
+pub fn JetStream.pause_consumer(js: JetStream, stream: str, name: str, until: std.time.Timestamp) fails { Error } {
+    check_consumer(stream, name)?
+    let o = json_out()
+    put_time(mut o, "pause_until", .Some(until))
+    let _ = api(js, "CONSUMER.PAUSE.$stream.$name", json_end(o))?
+}
+
+pub fn JetStream.resume_consumer(js: JetStream, stream: str, name: str) fails { Error } {
+    check_consumer(stream, name)?
+    let _ = api(js, "CONSUMER.PAUSE.$stream.$name", "")?
+}
+
+/// Moves a consumer back or forward to a stream position; zero for its last acknowledged message.
+/// Needs NATS 2.14 or newer.
+pub fn JetStream.reset_consumer(js: JetStream, stream: str, name: str, seq: u64 = 0) fails { Error } {
+    check_consumer(stream, name)?
+    let o = json_out()
+    put_u64(mut o, "seq", seq)
+    let _ = api(js, "CONSUMER.RESET.$stream.$name", json_end(o))?
+}
+
+/// Takes the pinned reader's place away, so another one gets a turn.
+pub fn JetStream.unpin_consumer(js: JetStream, stream: str, name: str, group: str) fails { Error } {
+    check_consumer(stream, name)?
+    let o = json_out()
+    put_raw(mut o, "group", quote(group))
+    let _ = api(js, "CONSUMER.UNPIN.$stream.$name", json_end(o))?
+}

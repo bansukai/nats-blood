@@ -1,0 +1,80 @@
+/// Stores and reads messages while you restart the server, which must run with `-js` and keep its
+/// data: `blood run examples.jetstream_reconnect.main -- nats://127.0.0.1:4222 10`.
+/// Every message must arrive, whatever happens to the connection.
+namespace examples.jetstream_reconnect
+
+priv const S: str = "BLOOD_RESTART"
+
+/// Publishes `n` numbered messages, 100 a second. The id makes repeating safe.
+priv fn store(js: nats.JetStream, n: u64) -> u64 needs { std.sys.Clock } {
+    let retries: u64 = 0
+    for i in 0..n {
+        loop {
+            let ack = try js.publish("restart.x", "$i", nats.StoreOptions { id: "$i" })
+            if ack is .Ok(_) { break }
+            retries += 1
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    retries
+}
+
+/// Reads through a durable consumer until every message was seen. Returns how many came twice.
+priv fn work(js: nats.JetStream, n: u64) -> Result<u64, nats.Error> needs { std.sys.Clock } {
+    let reading = js.consume(S, "work") catch { err => return .Err(err) }
+    let seen: Set<str> = Set.new()
+    let twice: u64 = 0
+    let outcome: Result<(), nats.Error> = try {
+        while seen.len() < n {
+            let .Some(m) = reading.next_timeout(std.time.seconds(20))? else { break }
+            if !seen.insert(m.text() ?? "") { twice += 1 }
+            js.ack(m)?
+        }
+    }
+    reading.stop()
+    match outcome {
+        .Ok(_) => .Ok(twice),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+/// Reads everything in order. Returns how many were out of place.
+priv fn follow(js: nats.JetStream, n: u64) -> Result<u64, nats.Error> needs { std.sys.Clock } {
+    let reading = js.ordered(S) catch { err => return .Err(err) }
+    let wrong: u64 = 0
+    let outcome: Result<(), nats.Error> = try {
+        for i in 0..n {
+            let m = reading.next_timeout(std.time.seconds(20))?
+            if (m.text() ?? "") != "$i" { wrong += 1 }
+        }
+    }
+    reading.stop()
+    match outcome {
+        .Ok(_) => .Ok(wrong),
+        .Err(err) => .Err(err.clone()),
+    }
+}
+
+priv fn run(c: nats.Conn, seconds: u64) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let js = c.jetstream(nats.JetStreamOptions { timeout: std.time.seconds(2) })
+    if (try js.delete_stream(S)) is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+    let _ = js.create_stream(nats.StreamConfig { name: S, subjects: ["restart.>"] })?
+    let _ = js.create_consumer(S, nats.ConsumerConfig { name: "work", durable: true, ack_wait: std.time.seconds(5) })?
+    let n = seconds * 100
+    let (retries, twice, wrong) = all { store(js, n), work(js, n), follow(js, n) }
+    let text = "$n stored with $retries retries, ${twice?} read twice, ${wrong?} out of order, ${c.stats().reconnects} reconnects\n"
+    std.sys.Stdio.write_out(text) ?? ()
+    js.delete_stream(S)?
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let (config, rest) = examples.settings()?
+    let seconds: u64 = if rest.len() > 0 { std.num.parse_u64(rest[0]) ?? 10 } else { 10 }
+    let done: Result<(), nats.Error> = provide { std.tasks.PoolTasks } { nats.connect(config) { c => try run(c, seconds) }? }
+    if done is .Err(err) {
+        std.sys.Stdio.eprintln("nats: $err")
+        return 1
+    }
+    0
+}

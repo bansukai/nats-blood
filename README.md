@@ -1,7 +1,7 @@
 # NATS client for Blood
 
-A [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue groups, headers
-and request/reply, over one connection that any number of tasks can share. Tested with Blood 0.0.25
+A [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue groups, headers,
+request/reply and JetStream, over one connection that any number of tasks can share. Tested with Blood 0.0.25
 and NATS server 2.11 and 2.15. [ROADMAP.md](ROADMAP.md) lists what is still missing compared with the
 Go client.
 
@@ -72,7 +72,39 @@ When a JWT is about to expire, `conn.set_creds` replaces it for the next login.
 - TLS 1.3 only, and no client certificates: Blood supports neither TLS 1.2 nor the latter.
 - Without TLS, passwords and tokens are sent as plain text. NKEY secrets never leave the program.
 
-Not supported yet: JetStream.
+## JetStream
+
+`conn.jetstream()` gives access to stored messages. The server must run with `-js`.
+
+```rust
+priv fn orders(conn: nats.Conn) needs { std.sys.Clock } fails { nats.Error } {
+    let js = conn.jetstream()
+    let _ = js.create_stream(nats.StreamConfig { name: "ORDERS", subjects: ["orders.>"] })?
+    let _ = js.publish("orders.new", "42", nats.StoreOptions { id: "order-42" })?
+
+    let _ = js.create_consumer("ORDERS", nats.ConsumerConfig { name: "billing", durable: true })?
+    for msg in js.fetch("ORDERS", "billing", 10)? { js.ack(msg)? }
+}
+```
+
+| Call | Does |
+|---|---|
+| `js.publish` | Stores a message and waits for the confirmation. `StoreOptions` has ids against duplicates, expected positions, lifetimes and schedules. |
+| `js.start_publish`, `js.finish_publishes` | Has many publishes under way at once, which is much faster. |
+| `js.create_stream`, `js.create_consumer` and others | Create, update, inspect, list and delete streams and consumers; purge, pause, reset. |
+| `js.fetch` | Reads a batch of messages. |
+| `js.consume` | Reads without end, asking for more ahead of time. |
+| `js.ordered` | Reads a stream in order, without gaps or acks, starting over by itself if something gets lost. |
+| `js.push` | Reads a push consumer. |
+| `js.ack`, `js.ack_confirmed`, `js.nak`, `js.in_progress`, `js.term` | Answers a message. `msg.info()` tells where it came from. |
+| `js.get_msg`, `js.delete_msg` | Reads or deletes a single message by position or subject. |
+
+- **Finish readers.** `consume`, `ordered` and `push` return something to `stop`; the compiler
+  complains if a path forgets it.
+- **A lost connection doesn't lose messages**, as readers continue by themselves. `js.publish` can
+  fail meanwhile; give the message an `id` and publish it again.
+- **Unacknowledged messages come back** after `ConsumerConfig.ack_wait`, so handling one twice must be
+  harmless.
 
 ## Develop
 
@@ -90,5 +122,8 @@ docker run --rm -p 127.0.0.1:4222:4222 nats:2.15
 nats reply svc.echo pong
 blood run examples.integration.main -- nats://127.0.0.1:4222
 ```
+
+With `-js` after `nats:2.15`, the server also suits `examples.jetstream.main` and
+`examples.jetstream_reconnect.main`, which reads and writes while you restart the server.
 
 It also takes `--ca FILE`, `--creds FILE`, `--nkey FILE` and `--tls-first`.

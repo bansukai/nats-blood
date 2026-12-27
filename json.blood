@@ -1,0 +1,102 @@
+/// Small helpers for JetStream's JSON: fields left out when empty, and reading that tolerates
+/// `null` and anything newer servers add.
+namespace nats
+
+priv const NO_TIME: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+
+/// An object being written.
+priv struct JsonOut { s: str }
+
+priv fn json_out() -> JsonOut { JsonOut { s: "{" } }
+
+/// Adds a field whose value is already JSON.
+priv fn put_raw(mut o: JsonOut, key: str, json: str) {
+    if o.s.len() > 1 { o.s.push(",") }
+    o.s.push(quote(key))
+    o.s.push(":")
+    o.s.push(json)
+}
+
+priv fn quote(text: str) -> str { std.json.encode<str>(text) }
+
+priv fn put_str(mut o: JsonOut, key: str, v: str) { if v.len() > 0 { put_raw(mut o, key, quote(v)) } }
+
+priv fn put_u64(mut o: JsonOut, key: str, v: u64) { if v > 0 { put_raw(mut o, key, "$v") } }
+
+priv fn put_i64(mut o: JsonOut, key: str, v: i64) { if v != 0 { put_raw(mut o, key, "$v") } }
+
+priv fn put_bool(mut o: JsonOut, key: str, v: bool) { if v { put_raw(mut o, key, "true") } }
+
+priv fn put_duration(mut o: JsonOut, key: str, v: std.time.Duration) { put_i64(mut o, key, v.ns) }
+
+priv fn put_time(mut o: JsonOut, key: str, v: Option<std.time.Timestamp>) {
+    if v is .Some(t) { put_raw(mut o, key, quote(std.time.format_rfc3339(t))) }
+}
+
+priv fn put_strs(mut o: JsonOut, key: str, v: Vec<str>) { if v.len() > 0 { put_raw(mut o, key, std.json.encode(v)) } }
+
+priv fn put_map(mut o: JsonOut, key: str, v: Map<str, str>) { if v.len() > 0 { put_raw(mut o, key, std.json.encode(v)) } }
+
+/// Adds a list of values that are already JSON.
+priv fn put_list(mut o: JsonOut, key: str, items: Vec<str>) {
+    if items.len() > 0 { put_raw(mut o, key, "[${std.text.join(items, ",")}]") }
+}
+
+priv fn json_end(o: JsonOut) -> str { "${o.s}}" }
+
+// Reading
+
+priv fn parse_json(text: [u8]) -> std.json.Doc fails { Error } {
+    std.json.Doc.parse_bytes(text) catch { _ => fail Error.Protocol("server sent invalid JSON") }
+}
+
+priv fn get_str(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn get_u64(n: std.json.DocNode, key: str) -> u64 { if n.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+priv fn get_i64(n: std.json.DocNode, key: str) -> i64 { if n.get(key) is .Some(v) { v.as_i64() ?? 0 } else { 0 } }
+
+priv fn get_bool(n: std.json.DocNode, key: str) -> bool { if n.get(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+priv fn get_duration(n: std.json.DocNode, key: str) -> std.time.Duration { std.time.Duration { ns: get_i64(n, key) } }
+
+/// Go writes a time that was never set as the year 1, which doesn't fit and counts as none.
+priv fn get_time(n: std.json.DocNode, key: str) -> Option<std.time.Timestamp> {
+    let text = get_str(n, key)
+    if text.len() == 0 || text.starts_with("0001-") { return .None }
+    try { .Some(std.time.parse_rfc3339(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn get_strs(n: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.get(key) is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(v) { out.push(v.as_str() ?? "") } }
+    }
+    out
+}
+
+priv fn get_u64s(n: std.json.DocNode, key: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if n.get(key) is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(v) { out.push(v.as_u64() ?? 0) } }
+    }
+    out
+}
+
+priv fn get_map(n: std.json.DocNode, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if n.get(key) is .Some(m) && m.is_object() {
+        let it = m.fields()
+        while it.next(m) is .Some(f) { out.insert(f.key_str(), f.value.as_str() ?? "") }
+    }
+    out
+}
+
+priv fn get_counts(n: std.json.DocNode, key: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    if n.get(key) is .Some(m) && m.is_object() {
+        let it = m.fields()
+        while it.next(m) is .Some(f) { out.insert(f.key_str(), f.value.as_u64() ?? 0) }
+    }
+    out
+}

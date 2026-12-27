@@ -1,0 +1,112 @@
+/// JSON, headers and status messages of JetStream, without a server.
+namespace nats
+
+priv fn status(code: u64, text: str) -> Msg { Msg { subject: "x", reply: "", headers: [], status: code, description: text.clone(), payload: [], sid: 1 } }
+
+priv fn stored(reply: str) -> Msg { Msg { subject: "x", reply: reply.clone(), headers: [], status: 0, description: "", payload: [1], sid: 1 } }
+
+test "stream settings survive JSON" {
+    let c = StreamConfig {
+        name: "ORDERS",
+        description: "say \"hi\"",
+        subjects: ["orders.*", "more.>"],
+        retention: .WorkQueue,
+        storage: .Memory,
+        replicas: 3,
+        max_msgs: 10,
+        max_age: std.time.seconds(60),
+        discard: .New,
+        compression: .S2,
+        allow_direct: true,
+        allow_msg_ttl: true,
+        placement: .Some(Placement { cluster: "east", tags: ["ssd"] }),
+        sources: [StreamSource { name: "OTHER", start_seq: 5, transforms: [SubjectTransform { source: "a", destination: "b" }], api_prefix: "$$JS.hub.API" }],
+        republish: .Some(Republish { source: "a.>", destination: "b.>", headers_only: true }),
+        consumer_max_ack_pending: 7,
+    }
+    c.metadata.insert("owner", "me")
+    let text = stream_json(c)
+    let doc = parse_json(text)?
+    let back = read_stream_config(doc.root())
+    assert stream_json(back) == text
+    assert back.description == "say \"hi\"" && back.retention == .WorkQueue && back.sources[0].start_seq == 5
+}
+
+test "consumer settings survive JSON" {
+    let c = ConsumerConfig {
+        name: "worker",
+        durable: true,
+        filter_subjects: ["a", "b"],
+        deliver: .ByStartTime,
+        start_time: .Some(std.time.Timestamp { ns: 1_700_000_000_123_000_000 }),
+        ack: .All,
+        backoff: [std.time.seconds(1), std.time.seconds(5)],
+        max_ack_pending: -1,
+        priority: .PinnedClient,
+        priority_groups: ["g"],
+        flow_control: true,
+    }
+    let text = consumer_json(c)
+    let doc = parse_json(text)?
+    let back = read_consumer_config(doc.root())
+    assert consumer_json(back) == text
+    assert back.durable && back.backoff.len() == 2 && back.start_time == c.start_time
+}
+
+test "null, missing and unknown fields are fine" {
+    let doc = parse_json("{\"name\":\"s\",\"subjects\":null,\"placement\":null,\"retention\":\"brand-new\",\"future\":{\"a\":1},\"opt_start_time\":\"0001-01-01T00:00:00Z\"}")?
+    let c = read_stream_config(doc.root())
+    assert c.subjects.len() == 0 && c.placement is .None && c.retention == .Limits
+    assert get_time(doc.root(), "opt_start_time") is .None
+}
+
+test "API errors keep their codes" {
+    let doc = parse_json("{\"error\":{\"code\":404,\"err_code\":10059,\"description\":\"stream not found\"}}")?
+    let .Err(err) = try check_api_error(doc.root()) else {
+        assert false
+        return
+    }
+    assert err.is_not_found() && !err.is_wrong_sequence()
+}
+
+test "publish options become headers" {
+    let h = store_headers(StoreOptions { id: "7", expected_last_seq: .Some(0), ttl: .Some(std.time.seconds(2)) })
+    assert h == [
+        Header { name: "Nats-Msg-Id", value: "7" },
+        Header { name: "Nats-Expected-Last-Sequence", value: "0" },
+        Header { name: "Nats-TTL", value: "2000ms" },
+    ]
+}
+
+test "ack subjects of all server versions" {
+    let old = stored("$$JS.ACK.S.C.2.30.4.1700000000000000000.9").info()?
+    assert old.stream == "S" && old.consumer == "C" && old.deliveries == 2 && old.stream_seq == 30
+    assert old.consumer_seq == 4 && old.pending == 9 && old.domain == ""
+    let new = stored("$$JS.ACK.hub.acc.S.C.1.5.6.1700000000000000000.0.rnd").info()?
+    assert new.domain == "hub" && new.stream == "S" && new.stream_seq == 5 && new.pending == 0
+    assert stored("$$JS.ACK._.acc.S.C.1.5.6.17.0").info()?.domain == ""
+    assert (try stored("_INBOX.x").info()) is .Err(_)
+}
+
+test "status messages" {
+    assert read_note(status(0, "")) == .Data
+    assert read_note(status(100, "Idle Heartbeat")) == .Alive
+    assert read_note(status(409, "Message Size Exceeds MaxBytes")) == .PullDone { msgs: 0, bytes: 0 }
+    assert read_note(status(409, "Leadership Change")) == .PullLost
+    assert read_note(status(423, "Nats-Wrong-Pin-Id")) == .PinLost
+    assert read_note(status(503, "")) == .NoConsumer
+    assert read_note(status(409, "Consumer Deleted")) is .Failed(.Api { err_code: 10014, .. })
+    let left = status(408, "Request Timeout")
+    left.headers.push(Header { name: "Nats-Pending-Messages", value: "12" })
+    left.headers.push(Header { name: "Nats-Pending-Bytes", value: "34" })
+    assert read_note(left) == .PullDone { msgs: 12, bytes: 34 }
+    // A stored message may have a status of its own.
+    let user = status(404, "mine")
+    user.reply = "$$JS.ACK.S.C.1.1.1.1.0"
+    assert read_note(user) == .Data
+}
+
+test "names that would break subjects are refused" {
+    for bad in ["", "a.b", "a b", "a*", ">", "a/b"] { assert (try check_name(bad, "stream")) is .Err(.Invalid(_)) }
+    check_name("ok-name_1", "stream")?
+}

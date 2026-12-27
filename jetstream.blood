@@ -1,0 +1,310 @@
+/// JetStream: messages that the server stores. This file has the handle, publishing and
+/// acknowledging; streams, consumers and reading have their own.
+namespace nats
+
+/// Access to JetStream through a connection. Cheap to make, and tasks can share it.
+pub struct JetStream {
+    priv conn: view Conn,
+    priv prefix: str,
+    priv timeout: std.time.Duration,
+}
+
+pub struct JetStreamOptions {
+    /// Use the JetStream of another domain, such as a leaf node's.
+    pub domain: str = "",
+    /// Subject prefix if the account imports JetStream under another name.
+    pub prefix: str = "$$JS.API",
+    /// Limit for each request.
+    pub timeout: std.time.Duration = std.time.seconds(5),
+}
+
+pub fn Conn.jetstream(c: Conn, options: JetStreamOptions = JetStreamOptions {}) -> JetStream from { c } {
+    let prefix: str = if options.domain.len() > 0 { "$$JS.${options.domain}.API" } else { options.prefix.clone() }
+    JetStream { conn: c, prefix, timeout: options.timeout }
+}
+
+/// Sends a management request and returns the JSON reply. `op` is the subject after the prefix.
+priv fn api(js: JetStream, op: str, body: str) -> Msg fails { Error } {
+    let msg = js.conn.request("${js.prefix}.$op", body, js.timeout)?
+    check_api_error(parse_json(msg.payload)?.root())?
+    msg
+}
+
+priv fn check_api_error(root: std.json.DocNode) fails { Error } {
+    if root.get("error") is .Some(e) && e.is_object() {
+        fail .Api { code: get_u64(e, "code"), err_code: get_u64(e, "err_code"), description: get_str(e, "description") }
+    }
+}
+
+/// Stream and consumer names become parts of subjects.
+priv fn check_name(name: str, what: str) fails { Error } {
+    if name.len() == 0 { fail .Invalid("$what name is empty") }
+    if has_blank_or_control(name) { fail .Invalid("$what name contains whitespace") }
+    for b in std.bytes.of_str(name) {
+        if b == '.' || b == '*' || b == '>' || b == '/' || b == '\\' { fail .Invalid("$what name contains one of . * > / \\") }
+    }
+}
+
+// Account
+
+@derive(Copy, Eq, Show)
+pub struct AccountLimits {
+    /// Limits are -1 when there is none.
+    pub max_memory: i64,
+    pub max_storage: i64,
+    pub max_streams: i64,
+    pub max_consumers: i64,
+}
+
+/// What the account uses, in total or for one replication tier.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    pub memory: u64,
+    pub storage: u64,
+    pub streams: u64,
+    pub consumers: u64,
+    pub limits: AccountLimits,
+}
+
+pub struct AccountInfo {
+    pub usage: Usage,
+    pub tiers: Map<str, Usage>,
+    pub domain: str,
+    pub api_requests: u64,
+    pub api_errors: u64,
+}
+
+priv fn read_usage(n: std.json.DocNode) -> Usage {
+    let limits = AccountLimits { max_memory: -1, max_storage: -1, max_streams: -1, max_consumers: -1 }
+    if n.get("limits") is .Some(l) {
+        limits = AccountLimits {
+            max_memory: get_i64(l, "max_memory"),
+            max_storage: get_i64(l, "max_storage"),
+            max_streams: get_i64(l, "max_streams"),
+            max_consumers: get_i64(l, "max_consumers"),
+        }
+    }
+    Usage {
+        memory: get_u64(n, "memory"),
+        storage: get_u64(n, "storage"),
+        streams: get_u64(n, "streams"),
+        consumers: get_u64(n, "consumers"),
+        limits,
+    }
+}
+
+pub fn JetStream.account_info(js: JetStream) -> AccountInfo fails { Error } {
+    let msg = api(js, "INFO", "")?
+    let doc = parse_json(msg.payload)?
+    let root = doc.root()
+    let tiers: Map<str, Usage> = Map.new()
+    if root.get("tiers") is .Some(t) && t.is_object() {
+        let it = t.fields()
+        while it.next(t) is .Some(f) { tiers.insert(f.key_str(), read_usage(f.value)) }
+    }
+    let info = AccountInfo { usage: read_usage(root), tiers, domain: get_str(root, "domain"), api_requests: 0, api_errors: 0 }
+    if root.get("api") is .Some(a) {
+        info.api_requests = get_u64(a, "total")
+        info.api_errors = get_u64(a, "errors")
+    }
+    info
+}
+
+// Publishing
+
+/// Proof that a message was stored.
+@derive(Eq, Show)
+pub struct PubAck {
+    pub stream: str,
+    pub seq: u64,
+    /// The stream already had a message with this `id`, so this one was not stored again.
+    pub duplicate: bool,
+    pub domain: str,
+    /// New total, for streams of counters.
+    pub counter: str,
+}
+
+/// Has the server publish the message later or repeatedly. Needs `StreamConfig.allow_schedules`.
+pub struct Schedule {
+    /// When, such as `@at 2030-01-01T00:00:00Z`, `@every 5m` or a cron pattern.
+    pub pattern: str,
+    /// Where to publish it.
+    pub target: str,
+    /// Publish the last message of this subject instead of this one's payload.
+    pub source: str = "",
+    /// Lifetime of the messages it makes; zero for no limit.
+    pub ttl: std.time.Duration = std.time.seconds(0),
+    pub time_zone: str = "",
+}
+
+pub struct StoreOptions {
+    pub headers: Vec<Header> = [],
+    /// Identifies the message, so that sending it twice stores it once.
+    pub id: str = "",
+    /// Refuse to store unless all of these hold.
+    pub expected_stream: str = "",
+    pub expected_last_id: str = "",
+    pub expected_last_seq: Option<u64> = .None,
+    pub expected_last_subject_seq: Option<u64> = .None,
+    /// Subject for `expected_last_subject_seq`, which may use wildcards; empty for the message's own.
+    pub expected_last_subject: str = "",
+    /// Delete the message after this long. Needs `StreamConfig.allow_msg_ttl`.
+    pub ttl: Option<std.time.Duration> = .None,
+    pub schedule: Option<Schedule> = .None,
+    /// Further attempts if no stream answers, as while a cluster elects a leader.
+    pub retries: u64 = 2,
+    pub retry_wait: std.time.Duration = std.time.millis(250),
+}
+
+priv fn duration_text(d: std.time.Duration) -> str { "${nanos(d) / 1_000_000}ms" }
+
+priv fn store_headers(o: StoreOptions) -> Vec<Header> {
+    let out = o.headers.clone()
+    add_header(mut out, "Nats-Msg-Id", o.id)
+    add_header(mut out, "Nats-Expected-Stream", o.expected_stream)
+    add_header(mut out, "Nats-Expected-Last-Msg-Id", o.expected_last_id)
+    if o.expected_last_seq is .Some(n) { add_header(mut out, "Nats-Expected-Last-Sequence", "$n") }
+    if o.expected_last_subject_seq is .Some(n) { add_header(mut out, "Nats-Expected-Last-Subject-Sequence", "$n") }
+    add_header(mut out, "Nats-Expected-Last-Subject-Sequence-Subject", o.expected_last_subject)
+    if o.ttl is .Some(d) { add_header(mut out, "Nats-TTL", duration_text(d)) }
+    if o.schedule is .Some(s) {
+        add_header(mut out, "Nats-Schedule", s.pattern)
+        add_header(mut out, "Nats-Schedule-Target", s.target)
+        add_header(mut out, "Nats-Schedule-Source", s.source)
+        if s.ttl.ns > 0 { add_header(mut out, "Nats-Schedule-TTL", duration_text(s.ttl)) }
+        add_header(mut out, "Nats-Schedule-Time-Zone", s.time_zone)
+    }
+    out
+}
+
+priv fn add_header(mut out: Vec<Header>, name: str, value: str) {
+    if value.len() > 0 { out.push(Header { name: name.clone(), value: value.clone() }) }
+}
+
+/// Publishes a message and waits until a stream has stored it. Fails with `NoResponders` if no
+/// stream wants the subject.
+pub fn JetStream.publish(js: JetStream, subject: str, payload: [u8], options: StoreOptions = StoreOptions {}) -> PubAck needs { std.sys.Clock } fails { Error } {
+    let headers = store_headers(options)
+    loop (left: u64 = options.retries) {
+        let answer = try js.conn.request(subject, payload, js.timeout, headers)
+        if answer is .Err(.NoResponders) && left > 0 {
+            std.sys.Clock.sleep(options.retry_wait)
+            continue(left - 1)
+        }
+        return read_ack(answer?)?
+    }
+}
+
+/// Publishes without waiting. Any number can be under way at once, which is much faster than
+/// one at a time. Finish each with [[JetStream.finish_publish]].
+pub fn JetStream.start_publish(js: JetStream, subject: str, payload: [u8], options: StoreOptions = StoreOptions {}) -> PendingRequest fails { Error } {
+    js.conn.start_request(subject, payload, store_headers(options))?
+}
+
+/// Waits until the message from [[JetStream.start_publish]] is stored.
+pub fn JetStream.finish_publish(js: JetStream, move pending: PendingRequest) -> PubAck fails { Error } {
+    read_ack(js.conn.finish_request(move pending, js.timeout)?)?
+}
+
+/// Waits for all of these publishes, in order. Fails with the first error, if any, after the last
+/// one is settled.
+pub fn JetStream.finish_publishes(js: JetStream, move pending: Vec<PendingRequest>) -> Vec<PubAck> fails { Error } {
+    let acks: Vec<PubAck> = []
+    let failed: Option<Error> = .None
+    for p in move pending {
+        match move (try js.finish_publish(move p)) {
+            .Ok(ack) => acks.push(move ack),
+            .Err(err) => if failed is .None { failed = .Some(err) },
+        }
+    }
+    if failed is .Some(err) { fail err.clone() }
+    acks
+}
+
+/// Stops waiting for these publishes. They may still be stored.
+pub fn JetStream.abandon_publishes(js: JetStream, move pending: Vec<PendingRequest>) {
+    pending.drain_with { move p => js.conn.abandon_request(move p) }
+}
+
+priv fn read_ack(msg: Msg) -> PubAck fails { Error } {
+    let doc = parse_json(msg.payload)?
+    let root = doc.root()
+    check_api_error(root)?
+    let ack = PubAck {
+        stream: get_str(root, "stream"),
+        seq: get_u64(root, "seq"),
+        duplicate: get_bool(root, "duplicate"),
+        domain: get_str(root, "domain"),
+        counter: get_str(root, "val"),
+    }
+    if ack.stream.len() == 0 { fail .Protocol("reply is not from a stream") }
+    ack
+}
+
+// Acknowledging
+
+/// Marks a message as done, so it is not delivered again.
+pub fn JetStream.ack(js: JetStream, msg: Msg) fails { Error } { answer_stored(js, msg, "+ACK")? }
+
+/// Like [[JetStream.ack]], but waits until the server confirms.
+pub fn JetStream.ack_confirmed(js: JetStream, msg: Msg) fails { Error } {
+    check_stored(msg)?
+    let _ = js.conn.request(msg.reply, "+ACK", js.timeout)?
+}
+
+/// Asks for the message to be delivered again, after `delay` if it is not zero.
+pub fn JetStream.nak(js: JetStream, msg: Msg, delay: std.time.Duration = std.time.seconds(0)) fails { Error } {
+    answer_stored(js, msg, if delay.ns > 0 { "-NAK {\"delay\":${delay.ns}}" } else { "-NAK" })?
+}
+
+/// Asks for more time: the message counts as delivered just now.
+pub fn JetStream.in_progress(js: JetStream, msg: Msg) fails { Error } { answer_stored(js, msg, "+WPI")? }
+
+/// Gives up on the message: it is never delivered again, although it was not handled.
+pub fn JetStream.term(js: JetStream, msg: Msg, reason: str = "") fails { Error } {
+    answer_stored(js, msg, if reason.len() > 0 { "+TERM $reason" } else { "+TERM" })?
+}
+
+priv fn answer_stored(js: JetStream, msg: Msg, text: str) fails { Error } {
+    check_stored(msg)?
+    js.conn.publish(msg.reply, text)?
+}
+
+priv fn check_stored(msg: Msg) fails { Error } {
+    if !msg.reply.starts_with("$$JS.ACK.") { fail .Invalid("message is not from a consumer that needs acks") }
+}
+
+/// Where a message from a consumer came from.
+@derive(Eq, Show)
+pub struct MsgInfo {
+    pub stream: str,
+    pub consumer: str,
+    pub domain: str,
+    /// Position in the stream, and in what this consumer has delivered.
+    pub stream_seq: u64,
+    pub consumer_seq: u64,
+    /// Times delivered, this one included.
+    pub deliveries: u64,
+    /// Matching messages still to come.
+    pub pending: u64,
+    pub time: std.time.Timestamp,
+}
+
+/// Details of a message read through a consumer.
+pub fn Msg.info(m: Msg) -> MsgInfo fails { Error } {
+    let t = m.reply.split(".")
+    // Older servers leave out the domain and account; newer ones may add a token at the end.
+    let at: u64 = if t.len() == 9 { 0 } else { 2 }
+    if !m.reply.starts_with("$$JS.ACK.") || t.len() < 9 || t.len() == 10 { fail .Invalid("message is not from a consumer") }
+    let n = [std.num.parse_u64(t[i]) ?? 0 for i in at + 4..at + 9]
+    MsgInfo {
+        stream: t[at + 2].clone(),
+        consumer: t[at + 3].clone(),
+        domain: if at == 0 || t[2] == "_" { "" } else { t[2].clone() },
+        deliveries: n[0],
+        stream_seq: n[1],
+        consumer_seq: n[2],
+        time: std.time.Timestamp { ns: n[3].to_i64() },
+        pending: n[4],
+    }
+}

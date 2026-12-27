@@ -1,0 +1,202 @@
+/// Checks JetStream against a real server that runs with `-js`:
+/// `blood run examples.jetstream.main -- nats://127.0.0.1:4222`.
+/// It creates and deletes streams whose names start with `BLOOD_`.
+namespace examples.jetstream
+
+priv const S: str = "BLOOD_CHECK"
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn text(m: nats.Msg) -> str { m.text() ?? "(not text)" }
+
+priv fn wait() -> std.time.Duration { std.time.seconds(5) }
+
+priv fn fresh(js: nats.JetStream, config: nats.StreamConfig) fails { nats.Error } {
+    let gone = try js.delete_stream(config.name)
+    if gone is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+    let _ = js.create_stream(config)?
+}
+
+priv fn streams(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    assert (try js.stream_info("BLOOD_NONE")) is .Err(.Api { err_code: 10059, .. })
+    fresh(js, nats.StreamConfig { name: S, subjects: ["blood.>"], storage: .Memory, allow_direct: true })?
+    let info = js.stream_info(S)?
+    assert info.config.subjects == ["blood.>"] && info.state.msgs == 0 && info.config.storage == .Memory
+    info.config.description = "changed"
+    assert js.update_stream(info.config)?.config.description == "changed"
+    assert js.stream_for("blood.a")? == .Some(S) && js.stream_for("nobody.wants.this")? is .None
+    assert js.stream_names()?.contains(S) && js.streams("blood.a")?.len() == 1
+    assert js.account_info()?.usage.streams >= 1
+    say("ok streams")
+
+    assert js.publish("blood.a", "1", nats.StoreOptions { id: "m1", headers: [nats.Header { name: "X", value: "y" }] })?.seq == 1
+    assert js.publish("blood.a", "1", nats.StoreOptions { id: "m1" })?.duplicate
+    let wrong = try js.publish("blood.a", "2", nats.StoreOptions { expected_last_seq: .Some(9) })
+    let .Err(err) = wrong else {
+        assert false
+        return
+    }
+    assert err.is_wrong_sequence()
+    let nobody = try js.publish("nobody.wants.this", "2", nats.StoreOptions { retries: 0 })
+    assert nobody is .Err(.NoResponders)
+    let _ = js.publish("blood.b", "2", nats.StoreOptions { expected_last_seq: .Some(1), expected_stream: S })?
+    let _ = js.publish("blood.a", "3")?
+    say("ok publish")
+
+    for direct in [false, true] {
+        let first = js.get_msg(S, .Seq(1), direct)?
+        assert (first.text() ?? "") == "1" && first.subject == "blood.a" && first.header("x") == .Some("y")
+        assert first.time.ns > 0
+        assert js.get_msg(S, .LastOf("blood.a"), direct)?.seq == 3
+        assert js.get_msg(S, .NextOf { subject: "blood.*", seq: 2 }, direct)?.seq == 2
+        let none = try js.get_msg(S, .Seq(99), direct)
+        let .Err(missing) = none else {
+            assert false
+            return
+        }
+        assert missing.is_not_found()
+    }
+    let counted = js.stream_info(S, nats.StreamInfoOptions { subjects: ">" })?
+    assert counted.state.subjects.lookup("blood.a") == .Some(2)
+    js.delete_msg(S, 2, true)?
+    assert js.stream_info(S, nats.StreamInfoOptions { deleted: true })?.state.deleted == [2]
+    assert js.purge_stream(S, nats.PurgeOptions { subject: "blood.a", keep: 1 })? == 1
+    assert js.purge_stream(S)? == 1
+    say("ok single messages, delete and purge")
+}
+
+/// Publishes `n` numbered messages, many under way at once.
+priv fn fill(js: nats.JetStream, n: u64) fails { nats.Error } {
+    let sent: Vec<nats.PendingRequest> = []
+    let started: Result<(), nats.Error> = try { for i in 0..n { sent.push(js.start_publish("blood.n", "$i")?) } }
+    let acks = js.finish_publishes(move sent)?
+    started?
+    assert acks.len() == n && acks[n - 1].seq == acks[0].seq + n - 1
+}
+
+priv fn pulling(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    fill(js, 2000)?
+    say("ok 2000 publishes under way at once")
+    let made = js.create_consumer(S, nats.ConsumerConfig { name: "work", durable: true, ack_wait: std.time.seconds(2) })?
+    assert made.pending == 2000 && made.config.durable
+    let batch = js.fetch(S, "work", 10)?
+    assert batch.len() == 10 && text(batch[3]) == "3"
+    assert batch[3].info()?.consumer_seq == 4 && batch[3].info()?.stream == S
+    js.nak(batch[8])?
+    js.term(batch[9], "not wanted")?
+    // Answers are handled in order, so these confirm the ones above as well.
+    for i in 0..8 { js.ack_confirmed(batch[i])? }
+    let again = js.fetch(S, "work", 1)?
+    assert text(again[0]) == "8" && again[0].info()?.deliveries == 2
+    js.in_progress(again[0])?
+    js.ack_confirmed(again[0])?
+    assert js.consumer_info(S, "work")?.ack_pending == 0
+    say("ok fetch and acks")
+
+    let reading = js.consume(S, "work", nats.ConsumeOptions { max_messages: 100, stop_after: 1990 })?
+    let next: u64 = 10
+    let outcome: Result<(), nats.Error> = try {
+        while reading.next_timeout(wait())? is .Some(m) {
+            assert text(m) == "$next"
+            js.ack(m)?
+            next += 1
+        }
+    }
+    reading.stop()
+    outcome?
+    assert next == 2000
+    say("ok continuous reading")
+
+    let before = std.sys.Clock.now()
+    assert js.fetch(S, "work", 5, nats.FetchOptions { wait: std.time.seconds(0) })?.len() == 0
+    assert js.fetch(S, "work", 5, nats.FetchOptions { wait: std.time.millis(300) })?.len() == 0
+    assert std.sys.Clock.now() - before < 1_500_000_000
+    assert (try js.fetch(S, "gone", 1)) is .Err(.Api { err_code: 10014, .. })
+    say("ok empty and missing consumers")
+
+    assert js.consumer_names(S)? == ["work"] && js.consumers(S)?.len() == 1
+    js.pause_consumer(S, "work", std.time.Timestamp { ns: 4_000_000_000_000_000_000 })?
+    assert js.consumer_info(S, "work")?.paused
+    js.resume_consumer(S, "work")?
+    assert !js.consumer_info(S, "work")?.paused
+    let waiting = js.consume(S, "work")?
+    let quiet = try waiting.next_timeout(std.time.millis(200))
+    let deleted = try js.delete_consumer(S, "work")
+    let ended = try waiting.next_timeout(wait())
+    waiting.stop()
+    deleted?
+    assert quiet is .Err(.Timeout(_)) && ended is .Err(.Api { err_code: 10014, .. })
+    say("ok pause, resume and deletion while reading")
+}
+
+priv fn in_order(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let all_of = js.ordered(S)?
+    let outcome: Result<(), nats.Error> = try {
+        assert all_of.initial_pending() == 2000
+        for i in 0..2000 {
+            // Losing the consumer half way must not lose or repeat anything.
+            if i == 1000 { for name in js.consumer_names(S)? { js.delete_consumer(S, name)? } }
+            assert text(all_of.next_timeout(std.time.seconds(10))?) == "$i"
+        }
+    }
+    all_of.stop()
+    outcome?
+    say("ok ordered reading, consumer deleted half way")
+}
+
+priv fn pushed(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let config = nats.ConsumerConfig { name: "push", deliver_subject: "push.here", ack: .None, flow_control: true, idle_heartbeat: std.time.seconds(1) }
+    let _ = js.create_consumer(S, config)?
+    let reading = js.push(S, "push")?
+    let outcome: Result<(), nats.Error> = try {
+        for i in 0..2000 { assert text(reading.next_timeout(wait())?) == "$i" }
+        // Longer than two heartbeats: silence is fine as long as those arrive.
+        assert (try reading.next_timeout(std.time.millis(2500))) is .Err(.Timeout(_))
+    }
+    reading.stop()
+    outcome?
+    say("ok push with flow control")
+}
+
+/// What only NATS 2.11 and newer can do.
+priv fn newer(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    fresh(js, nats.StreamConfig { name: S, subjects: ["blood.>"], storage: .Memory, allow_msg_ttl: true })?
+    let _ = js.publish("blood.short", "x", nats.StoreOptions { ttl: .Some(std.time.seconds(1)) })?
+    let _ = js.create_consumer(S, nats.ConsumerConfig { name: "pin", priority: .PinnedClient, priority_groups: ["g"], pinned_ttl: std.time.seconds(5) })?
+    let who = nats.PriorityOptions { group: "g" }
+    let first = js.consume(S, "pin", nats.ConsumeOptions { priority: who.clone() })?
+    let got = try first.next_timeout(wait())
+    // Another reader gets nothing while the first one is pinned.
+    let sent = try js.publish("blood.long", "y")
+    let other = try js.fetch(S, "pin", 1, nats.FetchOptions { wait: std.time.millis(500), priority: who })
+    let more = try first.next_timeout(wait())
+    let unpinned = try js.unpin_consumer(S, "pin", "g")
+    first.stop()
+    let _ = sent?
+    unpinned?
+    assert got?.is_some() && other?.len() == 0 && more?.is_some()
+    std.sys.Clock.sleep(std.time.millis(1500))
+    assert js.stream_info(S)?.state.msgs == 1
+    say("ok pinned reader and message lifetime")
+}
+
+priv fn run(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let js = c.jetstream()
+    streams(js)?
+    pulling(js)?
+    in_order(js)?
+    pushed(js)?
+    newer(js)?
+    js.delete_stream(S)?
+    say("all good")
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let (config, _) = examples.settings()?
+    let done: Result<(), nats.Error> = provide { std.tasks.PoolTasks } { nats.connect(config) { c => try run(c) }? }
+    if done is .Err(err) {
+        std.sys.Stdio.eprintln("nats: $err")
+        return 1
+    }
+    0
+}

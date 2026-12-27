@@ -22,6 +22,10 @@ pub enum Error {
     PayloadTooLarge { size: u64, max: u64 },
     /// Nothing is subscribed to the requested subject.
     NoResponders,
+    /// JetStream refused a request. `code` is like an HTTP status; `err_code` is exact.
+    Api { code: u64, err_code: u64, description: str },
+    /// A JetStream consumer went quiet for longer than it promised.
+    NoHeartbeat,
     /// The subscription has ended and has no messages left.
     SubscriptionEnded,
     /// TLS failed, for example because the server's certificate is not trusted.
@@ -34,4 +38,17 @@ pub enum Error {
     Unsupported(str),
     /// The connection has shut down.
     Closed,
+}
+
+/// Whether a stream, consumer or message does not exist.
+pub fn Error.is_not_found(e: Error) -> bool {
+    if e is .Api { err_code, .. } { return err_code == 10059 || err_code == 10014 || err_code == 10037 || err_code == 10149 }
+    false
+}
+
+/// Whether a publish or update was refused because something else came first, that is, an
+/// `expected_...` option did not hold.
+pub fn Error.is_wrong_sequence(e: Error) -> bool {
+    if e is .Api { err_code, .. } { return err_code == 10071 || err_code == 10164 }
+    false
 }
