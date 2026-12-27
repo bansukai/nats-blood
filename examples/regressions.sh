@@ -11,7 +11,8 @@ echo 'max_subscriptions: 10' >"$D/limit.conf"
 cat >"$D/users.conf" <<X
 jetstream {}
 accounts { A { jetstream: enabled, users: [ {user: admin, password: pw},
-  {user: some, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.PURGE.>"]}}} ] } }
+  {user: some, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.PURGE.>"]}}},
+  {user: blind, password: pw, permissions: {publish: {deny: ["\$JS.API.DIRECT.GET.>", "\$JS.API.STREAM.MSG.GET.>"]}}} ] } }
 X
 stop(){ docker rm -f $P-js $P-limit $P-users $P-web $P-1 $P-2 >/dev/null 2>&1; docker network rm $P >/dev/null 2>&1; rm -f "$D"/*; rmdir "$D"; }
 trap stop EXIT
@@ -34,15 +35,18 @@ for c in ordered-new max-bytes refuse ping-zero; do run $c "$D/f" $U $c & done
 run sub-limit "$D/f" nats://127.0.0.1:14301 sub-limit nats://127.0.0.1:14300 &
 run rename "$D/f" nats://some:pw@127.0.0.1:14302 rename nats://admin:pw@127.0.0.1:14302 &
 run big "$D/j" ws://127.0.0.1:14303 big &
-for c in renamed overlap no-direct copied caught-up caught-up-objects short-wait pinned padded silent short-ttl; do run $c "$D/j" $U $c & done
+run no-lookup "$D/j" nats://blind:pw@127.0.0.1:14302 no-lookup &
+run drain-full "$D/f" $U drain-full &
+for c in renamed overlap no-direct copied caught-up caught-up-objects short-wait pinned padded silent short-ttl wildcard pin-expiry forged-pin reborn resumed; do run $c "$D/j" $U $c & done
 login &
 odd bad-header 18 19 $U 'NATS/1.0\r\nk: \xff\r\n\r\n'
 odd odd-status 17 18 $U 'NATS/1.0 ab\xc3\xa9\r\n\r\n'
 wait
-run race-meta "$D/j" $U race-meta & run race-rename "$D/j" $U race-rename & wait
+for c in race-meta race-rename mixed-2 mixed-3; do run $c "$D/j" $U $c & done; wait
 # These depend on load, so each runs alone.
 run endpoints "$D/f" $U endpoints
 run starve "$D/f" $U starve
+run ask-busy "$D/f" $U ask-busy
 bad=0
 for f in "$D"/*.out; do echo "== $(basename "$f" .out)"; grep -v "^  #" "$f" | cut -c1-600; grep -q "^FAILED" "$f" && bad=1; grep -q "^exit 0" "$f" || bad=1; done
 [ $bad = 0 ] && echo "all good" || { echo "some checks failed"; exit 1; }

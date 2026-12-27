@@ -214,7 +214,7 @@ priv fn answer_discovery(s: Service) {
     loop {
         let got: Option<Msg> = try { .Some(s.control.recv()?) } catch { std.sync.ChannelClosed => .None }
         let .Some(msg) = got else { return }
-        s.meter.with { m => { let _ = m.pending_bytes.fetch_sub(msg.size, .Relaxed) } }
+        s.meter.with { m => { let _ = m.pending_bytes.fetch_sub(weight_of(msg), .Relaxed) } }
         if msg.reply.len() == 0 { continue }
         let verb = msg.subject.replace(prefix, "")
         let answer: str = if verb.starts_with("PING") {
@@ -335,7 +335,7 @@ pub fn Service.next_timeout(s: Service, timeout: std.time.Duration) -> Option<Re
 }
 
 priv fn accept(s: Service, msg: Msg) -> Option<Request> needs { std.sys.Clock } {
-    s.meter.with { m => { let _ = m.pending_bytes.fetch_sub(msg.size, .Relaxed) } }
+    s.meter.with { m => { let _ = m.pending_bytes.fetch_sub(weight_of(msg), .Relaxed) } }
     let .Some(key) = std.SlotMap.Key.from_raw<Route>(msg.sid - 1) else { return .None }
     let name: Option<str> = s.endpoints.with { mut list => {
         for e in list { if e.key == key { return .Some(e.stats.name.clone()) } }

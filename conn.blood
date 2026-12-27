@@ -54,7 +54,8 @@ pub struct SubscribeOptions {
     pub max_msgs: u64 = 0,
     /// Unread messages to keep; newer ones are dropped once it is full.
     pub max_pending_msgs: u64 = 65_536,
-    /// Unread bytes of payload and headers to keep; newer messages are dropped once it is full.
+    /// Unread bytes of payload and headers to keep, where each header counts 64 bytes extra; newer
+    /// messages are dropped once it is full.
     pub max_pending_bytes: u64 = 67_108_864,
 }
 
@@ -101,6 +102,8 @@ priv linear struct State {
     waiters: std.SlotMap<Waiter>,
     inbox: str,
     inbox_ready: bool,
+    /// Callers with a time limit that wait for room. They go before those without.
+    hurrying: u64,
     /// Handed out by [[Conn.new_inbox]].
     inboxes: u64,
     /// Makes inbox names that nobody can guess from others.
@@ -155,16 +158,31 @@ priv fn lost_reason(c: Conn) -> Error {
 /// buffer was empty: otherwise it already knows there is work. Waits up to `limit` nanoseconds, or
 /// without end if that is `NO_LIMIT`, and returns how much of that is left.
 priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> from { write }) -> u64 fails { Error } {
+    let hurrying = false
+    defer {
+        if hurrying {
+            c.state.with { mut st => st.hurrying -= 1 }
+            // Others stood back for this and may have missed the signal.
+            let _ = c.room.try_send(())
+        }
+    }
     let left = limit
     let step: u64 = 1_000_000
     loop {
         let queued: Result<bool, Error> = c.state.with { mut st => {
+            let full = st.tx.len() >= c.max_queued && !st.tx.is_empty()
             if st.ended is .Some(err) {
                 .Err(err.clone())
             } else if st.stopping {
                 .Err(.Closed)
-            } else if st.tx.len() >= c.max_queued && !st.tx.is_empty() {
-                if st.online { .Ok(false) } else { .Err(.Disconnected) }
+            } else if full && !st.online {
+                .Err(.Disconnected)
+            } else if full || (st.online && st.hurrying > 0 && !hurrying) {
+                if limit != NO_LIMIT && !hurrying {
+                    hurrying = true
+                    st.hurrying += 1
+                }
+                .Ok(false)
             } else {
                 let idle = st.tx.is_empty()
                 let wrote = write(mut st)
@@ -182,7 +200,7 @@ priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> fro
             let wait = std.num.min<u64>(step, left)
             let _ = c.never.recv_timeout(wait)
             left -= wait
-            step = std.num.min<u64>(step * 2, 10_000_000)
+            step = std.num.min<u64>(step * 2, 4_000_000)
         }
         if std.tasks.scope_cancelled() { fail .Closed }
     }
@@ -322,7 +340,7 @@ priv fn taken(s: Subscription, size: u64) {
 /// read, so `while sub.next() is .Some(msg)` reads everything.
 pub fn Subscription.next(s: Subscription) -> Option<Msg> {
     let got: Option<Msg> = try { .Some(s.messages.recv()?) } catch { std.sync.ChannelClosed => .None }
-    if got is .Some(msg) { taken(s, msg.size) }
+    if got is .Some(msg) { taken(s, weight_of(msg)) }
     got
 }
 
@@ -331,14 +349,14 @@ pub fn Subscription.next_timeout(s: Subscription, timeout: std.time.Duration) ->
     let got = s.messages.recv_timeout(nanos(timeout))
     if got is .Err(.Closed) { fail .SubscriptionEnded }
     let .Some(msg) = got.ok() else { fail .Timeout("no message in time") }
-    taken(s, msg.size)
+    taken(s, weight_of(msg))
     msg
 }
 
 /// The next message if one has already arrived.
 pub fn Subscription.try_next(s: Subscription) -> Option<Msg> {
     let got = s.messages.try_recv().ok()
-    if got is .Some(msg) { taken(s, msg.size) }
+    if got is .Some(msg) { taken(s, weight_of(msg)) }
     got
 }
 
@@ -406,7 +424,11 @@ pub fn Conn.drain(c: Conn, timeout: std.time.Duration) fails { Error } {
             if err is .Timeout(_) {
                 c.state.with { mut st => {
                     st.draining = true
+                    let idle = st.tx.is_empty()
+                    // Room or not, or the server would go on sending what nobody reads.
+                    if st.online { for key in st.routes.keys_view() { encode_unsub(mut st.tx, sid_of(key), 0) } }
                     end_routes(mut st)
+                    if idle && !st.tx.is_empty() { wake(st) }
                 } }
             }
             fail err.clone()

@@ -146,6 +146,10 @@ priv enum Fault {
     LostAck,
     /// The first consumer is gone, and asking about it gets no answer.
     LostConsumer,
+    /// The same, and making another one takes longer than a second.
+    SlowConsumer,
+    /// Nobody answers questions about objects.
+    LostLookup,
 }
 
 priv struct FakeJs { subs: Vec<(str, str)>, saved: str, creates: u64, seq: u64 }
@@ -161,9 +165,10 @@ priv fn fake_send(fd: std.os.Fd, f: FakeJs, to: str, reply: str, headers: str, b
     }
 }
 
-priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, reply: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, reply: str, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if reply.len() == 0 { return }
     if subject.contains(".DIRECT.GET.") {
+        if fault == .LostLookup { return }
         if f.saved.len() == 0 {
             fake_send(fd, f, reply, "", "NATS/1.0 404 Message Not Found\r\n\r\n", "")?
         } else {
@@ -178,9 +183,10 @@ priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, re
         fake_send(fd, f, reply, "", "", "{\"success\":true,\"purged\":1}")?
     } else if subject.contains(".CONSUMER.CREATE.") {
         f.creates += 1
+        if fault == .SlowConsumer && f.creates > 1 { std.sys.Clock.sleep(std.time.millis(1_300)) }
         fake_send(fd, f, reply, "", "", "{\"stream_name\":\"S\",\"name\":\"c${f.creates}\",\"num_pending\":1,\"config\":{\"name\":\"c${f.creates}\"}}")?
     } else if subject.contains(".CONSUMER.MSG.NEXT.") {
-        if fault == .LostConsumer && f.creates == 1 {
+        if fault != .LostAck && f.creates == 1 {
             fake_send(fd, f, reply, "", "NATS/1.0 503\r\n\r\n", "")?
         } else {
             fake_send(fd, f, reply, "$$JS.ACK.S.c.1.1.1.1700000000000000000.0", "", "x")?
@@ -189,7 +195,7 @@ priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, re
 }
 
 /// Serves one client. Returns everything it sent.
-priv fn fake_js(listener: std.os.Fd, fault: Fault) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+priv fn fake_js(listener: std.os.Fd, fault: Fault) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, "INFO {\"max_payload\":1000000,\"headers\":true}\r\n")?
@@ -220,14 +226,14 @@ priv fn fake_js(listener: std.os.Fd, fault: Fault) -> str needs { std.sys.Net } 
     got.to_str()?
 }
 
-priv fn with_fault(fault: Fault, body: (JetStream) -> str from { body }) -> (str, str)
+priv fn with_fault(fault: Fault, timeout: std.time.Duration, body: (JetStream) -> str from { body }) -> (str, str)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     scope {
         let server = fork { fake_js(listener, fault) ?? "(server failed)" }
-        let got: Result<str, Error> = try connect(Config { servers: [Server { port }] }) { c => body(c.jetstream(JetStreamOptions { timeout: std.time.millis(200) })) }
+        let got: Result<str, Error> = try connect(Config { servers: [Server { port }] }) { c => body(c.jetstream(JetStreamOptions { timeout })) }
         let seen = server.join_ok()
         (got?, seen)
     }
@@ -235,7 +241,7 @@ priv fn with_fault(fault: Fault, body: (JetStream) -> str from { body }) -> (str
 
 test "a lost confirmation does not destroy the new object" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
-        let (outcome, seen) = with_fault(.LostAck) { js => {
+        let (outcome, seen) = with_fault(.LostAck, std.time.millis(200)) { js => {
             let put = try ObjectStore { js, bucket: "b" }.put("report", "data")
             if put is .Err(err) { "$err" } else { "stored" }
         } }?
@@ -247,7 +253,7 @@ test "a lost confirmation does not destroy the new object" {
 
 test "an ordered reader recovers when its consumer can't be looked up" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
-        let (outcome, seen) = with_fault(.LostConsumer) { js => {
+        let (outcome, seen) = with_fault(.LostConsumer, std.time.millis(200)) { js => {
             let got: Result<str, Error> = try {
                 let o = js.ordered("S")?
                 let m = try o.next()
@@ -298,7 +304,85 @@ test "a renamed object remembers its other name" {
     assert unbase64_name("!") == ""
 }
 
+test "an upload that can't look up the old object leaves nothing behind" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let (outcome, seen) = with_fault(.LostLookup, std.time.millis(200)) { js => {
+            let put = try ObjectStore { js, bucket: "b" }.put("report", "data")
+            if put is .Err(err) { "$err" } else { "stored" }
+        } }?
+        assert outcome.contains("Timeout") && !seen.contains("PUB $$O.b.M.")
+        assert !seen.contains("PUB $$O.b.C.") || seen.contains("STREAM.PURGE")
+    }
+}
+
+test "short waits do not keep a reader from starting over on a slow server" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let (outcome, seen) = with_fault(.SlowConsumer, std.time.seconds(5)) { js => {
+            let got: Result<str, Error> = try {
+                let o = js.ordered("S")?
+                let text: str = "nothing"
+                for _ in 0..12 {
+                    if (try o.next_timeout(std.time.millis(300))) is .Ok(m) {
+                        text = m.text() ?? ""
+                        break
+                    }
+                }
+                o.stop()
+                text
+            }
+            match got { .Ok(text) => text.clone(), .Err(err) => "$err" }
+        } }?
+        assert outcome == "x"
+        // Every consumer is deleted again, also those whose confirmation came too late.
+        assert seen.split(".CONSUMER.CREATE.").len() == seen.split(".CONSUMER.DELETE.").len()
+    }
+}
+
 // Hostile peers
+
+test "a pin counts only if the server gave it" {
+    let m = Msg { subject: "a", reply: "$$JS.ACK.x", headers: [Header { name: "Nats-Pin-Id", value: "forged" }, Header { name: "nats-pin-id", value: "real" }], status: 0, description: "", payload: [], sid: 1 }
+    assert pin_of(m, PriorityOptions {}) is .None
+    assert pin_of(m, PriorityOptions { group: "g" }) == .Some("real")
+    let refused = Msg { subject: "a", reply: "", headers: [], status: 400, description: "Bad Request - Not a Pinned Client Priority consumer", payload: [], sid: 1 }
+    assert read_note(refused) == .PinLost
+}
+
+test "an object can't claim the data of others" {
+    for id in ["", "*", ">", "a.b", "a b", "a\r\n", "\u{7f}"] { assert !valid_id(id) }
+    assert valid_id("Xy3_-") && valid_id("é")
+}
+
+test "a drain that finds no room still tells the server" {
+    provide { SimNet } {
+        with_sim(HELLO, Config { max_queued_bytes: 10 }) { c, mut io, mut near, far => {
+            let sub = c.subscribe("jobs", SubscribeOptions { queue: "workers" })?
+            defer c.unsubscribe(move sub)
+            let _ = turn(mut io, mut near, c)?
+            c.publish("a", "0123456789")?
+            assert (try c.drain(std.time.millis(20))) is .Err(.Timeout(_))
+            let _ = turn(mut io, mut near, c)?
+            assert received(far)?.contains("UNSUB ${sid_of(sub.key)}\r\n")
+        } }?
+    }
+}
+
+test "tiny headers count for the memory they take" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 1_000 })?
+            defer c.unsubscribe(move sub)
+            let lines: str = ""
+            for _ in 0..10 { lines.push("a:\r\n") }
+            let block = "NATS/1.0\r\n$lines\r\n"
+            for _ in 0..5 { std.sys.Net.send(far, "HMSG a ${sid_of(sub.key)} ${block.len()} ${block.len()}\r\n$block\r\n")? }
+            let _ = turn(mut io, mut near, c)?
+            assert sub.len() == 1 && sub.dropped() == 4
+            assert sub.try_next() is .Some(_)
+            assert sub.meter.with { m => m.pending_bytes.load(.Relaxed) } == 0
+        } }?
+    }
+}
 
 test "requests can only be answered by whoever got them" {
     provide { SimNet } {
@@ -327,7 +411,7 @@ test "requests can only be answered by whoever got them" {
 test "headers count as unread bytes" {
     provide { SimNet } {
         with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
-            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 40 })?
+            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 100 })?
             let block = "NATS/1.0\r\nk: 0123456789\r\n\r\n"
             for _ in 0..3 { std.sys.Net.send(far, "HMSG a ${sid_of(sub.key)} ${block.len()} ${block.len()}\r\n$block\r\n") ?? () }
             let _ = try turn(mut io, mut near, c)
@@ -502,6 +586,31 @@ test "discovered servers are mixed, except for the one in use" {
             assert names == ["a", "b", "c", "d", "h"]
         }
         assert orders.len() > 1
+    }
+}
+
+/// The order of servers after a connection that told us about some.
+priv fn learned(config: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let (near, far) = std.sim.SimNet.pair()?
+    std.sys.Net.close_quiet(move far)
+    let link = Link { wire: new_wire(move near), server: "h:1", info: ServerInfo { connect_urls: ["a:1", "b:1", "c:1", "d:1"] }, rx: std.bytes.Bytes.new(), rx_pos: 0 }
+    defer drop_link(.Some(move link))
+    let c = new_conn(config, "_INBOX.t.", [7; 32])
+    defer release_conn(move c)
+    c.state.with { mut st => go_online(mut st, link) }
+    let io = open_io(c)?
+    defer { std.sys.Poll.close(mut io.poll) ?? () }
+    let pool = new_pool(config)?
+    assert (try run_link(mut io, mut link, c, config, mut pool)) is .Err(_)
+    std.text.join([s.server.host.clone() for s in pool.list], "")
+}
+
+test "servers learned from a connection are mixed if wanted" {
+    provide { SimNet } {
+        // Chance is always the same here.
+        let mixed = learned(Config { servers: [Server { host: "h" }] })?
+        assert mixed.len() == 5 && mixed.ends_with("h") && mixed != "abcdh"
+        assert learned(Config { servers: [Server { host: "h" }], shuffle_servers: false })? == "abcdh"
     }
 }
 

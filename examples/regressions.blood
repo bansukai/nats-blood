@@ -97,16 +97,29 @@ priv fn sub_limit(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { n
     made?
 }
 
-/// `c` may not purge, which stands for a connection that breaks half way through the rename.
+priv fn encoded(text: str) -> str { std.enc.base64_str(text, .Url) }
+
+/// Leaves an object as a rename does that breaks off before the last step.
+priv fn half_rename(js: nats.JetStream, from: str, to: str) needs { std.sys.Clock } fails { nats.Error } {
+    let old = js.get_msg("OBJ_blood_f", .LastOf("$$O.blood_f.M.${encoded(from)}"))?.text() ?? ""
+    let _ = js.publish("$$O.blood_f.M.${encoded(from)}", old, nats.StoreOptions { headers: [nats.Header { name: "Nats-Rollup", value: "sub" }, nats.Header { name: "Blood-Renamed", value: encoded(to) }] })?
+    let new = old.replace("\"name\":\"$from\"", "\"name\":\"$to\"")
+    let _ = js.publish("$$O.blood_f.M.${encoded(to)}", new, nats.StoreOptions { headers: [nats.Header { name: "Nats-Rollup", value: "sub" }, nats.Header { name: "Blood-Renamed", value: encoded(from) }] })?
+}
+
+/// `c` may not purge. Renaming works all the same; two other renames were interrupted.
 priv fn rename(c: nats.Conn, admin: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
     let ajs = admin.jetstream()
     let full = ajs.create_object_store(nats.ObjectStoreConfig { bucket: "blood_f" })?
     let _ = full.put("a", "precious")?
     let _ = full.put("c", "kept")?
+    let _ = full.put("e", "moved")?
     let js = c.jetstream(nats.JetStreamOptions { timeout: std.time.seconds(1) })
-    let limited = js.object_store("blood_f")?
-    let broken = try limited.update_meta("a", nats.ObjectMeta { name: "b" })
-    let second = try limited.update_meta("c", nats.ObjectMeta { name: "d" })
+    let limited = try js.object_store("blood_f")?.update_meta("e", nats.ObjectMeta { name: "f" })
+    let f = text_of(try full.get("f"))
+    full.delete("f")?
+    half_rename(ajs, "a", "b")?
+    half_rename(ajs, "c", "d")?
     let names = [i.meta.name.clone() for i in full.list()?]
     // One is renamed again, of the other the old name is deleted.
     let again = try full.update_meta("a", nats.ObjectMeta { name: "b" })
@@ -114,10 +127,10 @@ priv fn rename(c: nats.Conn, admin: nats.Conn) needs { std.sys.Stdio, std.sys.Cl
     let b = text_of(try full.get("b"))
     let d = text_of(try full.get("d"))
     let after = [i.meta.name.clone() for i in full.list()?]
-    let stopped = broken is .Err(_) && second is .Err(_)
+    let chunks = full.status()?.stream.state.msgs - full.list(true)?.len()
     ajs.delete_object_store("blood_f")?
     let retry = if again is .Err(err) { "$err" } else { "success" }
-    verdict(!stopped || b != "precious" || d != "kept" || after.len() != 2, "interrupted renames left $names; retry: $retry; now $after with '$b' and '$d'")
+    verdict(limited is .Err(_) || f != "moved" || names.len() != 4 || chunks != 2 || b != "precious" || d != "kept" || after.len() != 2, "interrupted renames left $names; retry: $retry; now $after with '$b' and '$d'")
 }
 
 priv fn text_of(got: Result<Vec<u8>, nats.Error>) -> str {
@@ -237,6 +250,40 @@ priv fn ask(c: nats.Conn, go: Shared4) -> u64 {
     lost
 }
 
+/// Asks while four other tasks keep the queue of the same connection full.
+priv fn ask_busy(c: nats.Conn) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    let (_, answered) = all { flood_four(c, end, 1, 1_000_000)?, count_answers(c, end) }
+    verdict(answered.1 > 0 || answered.0 < 50, "requests among publishers of 1 MB: ${answered.0} answered, ${answered.1} timed out")
+}
+
+priv fn count_answers(c: nats.Conn, end: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let (good, late) = (0u64, 0u64)
+    while std.sys.Clock.now() < end {
+        if (try c.request("nobody.home", "", std.time.seconds(1))) is .Err(.NoResponders) { good += 1 } else { late += 1 }
+    }
+    (good, late)
+}
+
+/// A worker whose drain finds no room must not keep getting messages for its group.
+priv fn drain_full(good: nats.Conn, bad: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let queue = nats.SubscribeOptions { queue: "workers" }
+    let a = good.subscribe("jobs", queue)?
+    defer good.unsubscribe(move a)
+    let b = bad.subscribe("jobs", queue)?
+    defer bad.unsubscribe(move b)
+    good.flush(std.time.seconds(2))?
+    bad.flush(std.time.seconds(2))?
+    let big = Vec.filled<u8>(1_000_000, 'x')
+    for _ in 0..2 { bad.publish("flood", big)? }
+    let drained = try bad.drain(ms(0))
+    bad.flush(std.time.seconds(5))?
+    for i in 0..100 { good.publish("jobs", "$i")? }
+    good.flush(std.time.seconds(2))?
+    std.sys.Clock.sleep(ms(200))
+    verdict(drained is .Ok(_) || a.len() != 100, "drain without room: ${if drained is .Err(err) { "$err" } else { "success" }}; the other worker got ${a.len()} of 100")
+}
+
 priv fn run(a: nats.Conn, b: nats.Conn, check: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
     match check {
         "ordered-new" => ordered_new(a)?,
@@ -250,6 +297,8 @@ priv fn run(a: nats.Conn, b: nats.Conn, check: str) needs { std.tasks.Tasks, std
         "starve-64k" => starve(a, b, 65_536)?,
         "endpoints" => endpoints(a, b)?,
         "rename" => rename(a, b)?,
+        "ask-busy" => ask_busy(a)?,
+        "drain-full" => drain_full(a, b)?,
         _ => fail .Invalid("unknown check"),
     }
 }
@@ -259,6 +308,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Cloc
     let check: str = if rest.len() > 0 { rest[0].clone() } else { "" }
     let second: nats.Config = if rest.len() > 1 { nats.Config.from_url(rest[1])? } else { nats.Config { servers: config.servers.clone() } }
     if check == "ping-zero" { config.ping_interval = std.time.seconds(0) }
+    if check == "drain-full" { second.max_queued_bytes = 1 }
     if check == "ping-zero" || check == "sub-limit" { config.reconnect_wait = ms(50) }
     let done: Result<Result<Result<(), nats.Error>, nats.Error>, nats.Error> = provide { std.tasks.PoolTasks } {
         try nats.connect(config) { a => try nats.connect(second) { b => try run(a, b, check) } }

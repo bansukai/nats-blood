@@ -280,7 +280,8 @@ priv fn kv_store(kv: KeyValue, key: str, value: [u8], options: StoreOptions) -> 
 
 /// Sets a key only if it has no value yet. If it has one, this fails with an error for which
 /// [[Error.is_wrong_sequence]] is true. With `ttl`, the key expires after that time, which needs
-/// `KeyValueConfig.limit_marker_ttl`.
+/// `KeyValueConfig.limit_marker_ttl`. In a bucket with a `history` of more than one, the server
+/// raises a shorter `ttl` to that.
 pub fn KeyValue.create(kv: KeyValue, key: str, value: [u8], ttl: Option<std.time.Duration> = .None) -> u64 needs { std.sys.Clock } fails { Error } {
     match move (try kv_store(kv, key, value, StoreOptions { expected_last_subject_seq: .Some(0), ttl })) {
         .Ok(revision) => revision,
@@ -402,7 +403,8 @@ pub fn Watcher.stop(move w: Watcher) {
     reader.stop()
 }
 
-/// Waits for the next change. If the bucket is deleted, this waits for it to come back.
+/// Waits for the next change. If the bucket is deleted, this waits until there is one
+/// with this name again, and goes on with everything in it.
 pub fn Watcher.next(mut w: Watcher) -> Update needs { std.sys.Clock } fails { Error } { watch_until(mut w, std.u64.MAX)? }
 
 /// Like [[Watcher.next]], but fails with `Timeout` if nothing happens in time.

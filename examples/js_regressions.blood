@@ -73,6 +73,98 @@ priv fn racing(js: nats.JetStream, bucket: str, to: str) needs { std.sys.Stdio, 
     verdict(broken > 0 || refused > 0 || left > 4, "change to '$to' while replacing, 300 times: $broken broken$why, $refused refused, $left messages left")
 }
 
+/// One of several things that tasks may do with objects at the same time.
+priv fn act(s: nats.ObjectStore, op: u64, wait: u64) -> Result<(), nats.Error> needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: wait.to_i64() })
+    match op {
+        0 => try { let _ = s.put("a", "data")? },
+        1 => try { let _ = s.put("b", "data")? },
+        2 => try s.delete("a"),
+        3 => try s.delete("b"),
+        4 => try s.update_meta("a", nats.ObjectMeta { name: "a", description: "new" }),
+        5 => try s.update_meta("b", nats.ObjectMeta { name: "b", description: "new" }),
+        6 => try s.update_meta("a", nats.ObjectMeta { name: "b" }),
+        7 => try s.update_meta("a", nats.ObjectMeta { name: "c" }),
+        _ => try s.update_meta("b", nats.ObjectMeta { name: "a" }),
+    }
+}
+
+/// Lets two or three tasks work on the same names at once, in every combination. Afterwards each
+/// object must be complete, and all data must belong to one.
+priv fn mixed(js: nats.JetStream, three: bool) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let bucket: str = if three { "blood_r_mix3" } else { "blood_r_mix2" }
+    let s = objects(js, bucket)?
+    let faults: Map<str, u64> = Map.new()
+    let seed: u64 = 1
+    let rounds: u64 = 0
+    let end = std.sys.Clock.now() + 12_000_000_000
+    while std.sys.Clock.now() < end {
+        let _ = js.purge_stream("OBJ_$bucket")?
+        let _ = s.put("a", "data")?
+        if rounds % 162 >= 81 { let _ = s.put("b", "data")? }
+        let waits: Vec<u64> = []
+        for _ in 0..3 {
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            waits.push((seed / 65_536) % 1_500 * 1_000)
+        }
+        let (x, y, z) = (rounds % 9, rounds / 9 % 9, (seed / 256) % 9)
+        let results = scope {
+            let one = fork { act(s, x, waits[0]) }
+            let two = fork { act(s, y, waits[1]) }
+            let third: Result<(), nats.Error> = if three { act(s, z, waits[2]) } else { .Ok(()) }
+            [one.join_ok(), two.join_ok(), third]
+        }
+        rounds += 1
+        let fault: str = ""
+        for r in results {
+            if r is .Err(err) && !err.is_not_found() && !(err is .Invalid(_)) { fault = "$err" }
+        }
+        let live = s.list()?
+        for info in live {
+            let text = text_of(try s.get(info.meta.name))
+            if text != "data" { fault = "'${info.meta.name}': $text" }
+        }
+        let chunks = s.status()?.stream.state.msgs - s.list(true)?.len()
+        if chunks != live.len() { fault = "$chunks pieces of data for ${live.len()} objects" }
+        let deletes = x == 2 || x == 3 || y == 2 || y == 3 || (three && (z == 2 || z == 3))
+        if live.len() == 0 && !deletes { fault = "nothing left" }
+        if fault.len() > 0 {
+            let what = "${if three { "$x+$y+$z" } else { "$x+$y" }}: $fault"
+            let n = faults.lookup(what) ?? 0
+            faults.insert(what, n + 1)
+        }
+    }
+    js.delete_object_store(bucket)?
+    let list = std.text.join([" [${faults.lookup(k) ?? 0} x $k]" for k in faults.keys_view()], "")
+    verdict(faults.len() > 0 || rounds < 324, "objects changed by ${if three { "three" } else { "two" }} tasks at once, $rounds rounds:${if list.len() > 0 { list } else { " all intact" }}")
+}
+
+/// A description that names the data of everybody.
+priv fn wildcard(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let s = objects(js, "blood_r_wild")?
+    let _ = s.put("precious", "data")?
+    for id in [">", "*"] {
+        let _ = js.publish("$$O.blood_r_wild.M.eA==", "{\"name\":\"x\",\"bucket\":\"blood_r_wild\",\"nuid\":\"$id\",\"size\":4,\"chunks\":1}")?
+        let read = text_of(try s.get("x"))
+        if read == "data" { say("FAILED: read the data of others through '$id'") }
+        let _ = s.put("x", "mine")?
+        let _ = js.publish("$$O.blood_r_wild.M.eA==", "{\"name\":\"x\",\"bucket\":\"blood_r_wild\",\"nuid\":\"$id\",\"size\":4,\"chunks\":1}")?
+        s.delete("x")?
+    }
+    let kept = text_of(try s.get("precious"))
+    js.delete_object_store("blood_r_wild")?
+    verdict(kept != "data", "object ids with wildcards: 'precious' has '$kept'")
+}
+
+/// The user may not look up objects, but upload them.
+priv fn no_lookup(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let s = objects(js, "blood_r_look")?
+    let put = try s.put("a", "data")
+    let left = s.status()?.stream.state.msgs
+    js.delete_object_store("blood_r_look")?
+    verdict(put is .Ok(_) || left > 0, "upload without the right to look up objects: ${if put is .Err(err) { "$err" } else { "stored" }}, $left messages left")
+}
+
 priv fn renamed(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
     let s = objects(js, "blood_r_ren")?
     let _ = s.put("a", "precious")?
@@ -202,12 +294,119 @@ priv fn pinned(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails 
         // Someone takes the pin away once.
         if i == 2 { js.unpin_consumer("BLOOD_R1", "c", "g")? }
         let got = js.fetch("BLOOD_R1", "c", 2, options)?
-        if got.len() == 0 { got = js.fetch("BLOOD_R1", "c", 2, options)? }
         for m in got { js.ack(m)? }
         counts.push(got.len())
     }
     js.delete_stream("BLOOD_R1")?
     verdict(counts != [2, 2, 2], "fetches from a pinned consumer got $counts")
+}
+
+/// Reads with pauses longer than the server keeps a pin.
+priv fn pin_expiry(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    stream(js, "BLOOD_R4")?
+    for _ in 0..12 { let _ = js.publish("BLOOD_R4.a", "x")? }
+    let _ = js.create_consumer("BLOOD_R4", nats.ConsumerConfig { name: "c", priority: .PinnedClient, priority_groups: ["g"], pinned_ttl: secs(1) })?
+    let counts: Vec<u64> = []
+    for wait in [secs(3), secs(3), secs(0), secs(12)] {
+        let got = js.fetch("BLOOD_R4", "c", 2, nats.FetchOptions { wait, priority: nats.PriorityOptions { group: "g" } })?
+        for m in got { js.ack(m)? }
+        counts.push(got.len())
+        std.sys.Clock.sleep(secs(2))
+    }
+    js.delete_stream("BLOOD_R4")?
+    verdict(counts != [2, 2, 2, 2], "fetches with an expired pin got $counts")
+}
+
+/// Every second message claims to bring a pin.
+priv fn forged_pin(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let out: str = ""
+    let broken = false
+    for policy in ["none", "pinned", "overflow"] {
+        stream(js, "BLOOD_R5")?
+        for i in 0..20 {
+            let headers: Vec<nats.Header> = if i % 2 == 0 { [nats.Header { name: "Nats-Pin-Id", value: "forged" }] } else { [] }
+            let _ = js.publish("BLOOD_R5.a", "x", nats.StoreOptions { headers })?
+        }
+        let config = nats.ConsumerConfig { name: "c" }
+        let priority = nats.PriorityOptions {}
+        if policy != "none" {
+            config.priority = if policy == "pinned" { nats.PriorityPolicy.PinnedClient } else { nats.PriorityPolicy.Overflow }
+            config.priority_groups = ["g"]
+            priority.group = "g"
+        }
+        let _ = js.create_consumer("BLOOD_R5", config)?
+        let got: u64 = 0
+        let fetched: Result<(), nats.Error> = try {
+            for _ in 0..5 {
+                for m in js.fetch("BLOOD_R5", "c", 2, nats.FetchOptions { wait: secs(1), priority: priority.clone() })? {
+                    js.ack(m)?
+                    got += 1
+                }
+            }
+        }
+        // On a pinned consumer, this first has to wait for the pin of `fetch` to go.
+        if policy == "pinned" { js.unpin_consumer("BLOOD_R5", "c", "g")? }
+        let m = js.consume("BLOOD_R5", "c", nats.ConsumeOptions { max_messages: 2, priority: priority.clone() })?
+        let read: u64 = 0
+        let consumed: Result<(), nats.Error> = try {
+            while read < 10 {
+                if m.next_timeout(secs(2))? is .Some(msg) {
+                    js.ack(msg)?
+                    read += 1
+                }
+            }
+        }
+        m.stop()
+        js.delete_stream("BLOOD_R5")?
+        if got != 10 || read != 10 { broken = true }
+        out.push(" $policy: $got and $read")
+        if fetched is .Err(err) { out.push(" ($err)") }
+        if consumed is .Err(err) { out.push(" ($err)") }
+    }
+    verdict(broken, "forged pins, messages fetched and consumed, 10 each:$out")
+}
+
+/// A bucket that is deleted and made again under a watcher.
+priv fn reborn(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let kv = keys(js, nats.KeyValueConfig { bucket: "blood_r_new", storage: .Memory })?
+    for key in ["a", "b", "c"] { let _ = kv.put(key, "1")? }
+    let w = kv.watch()?
+    let seen: str = ""
+    for _ in 0..4 { seen.push("${update_text(try w.next_timeout(secs(5)))} ") }
+    std.sys.Clock.sleep(secs(3))
+    let again: Result<(), nats.Error> = try {
+        js.delete_key_value("blood_r_new")?
+        let made = keys(js, nats.KeyValueConfig { bucket: "blood_r_new", storage: .Memory })?
+        for key in ["x", "y", "z", "p", "q"] { let _ = made.put(key, "1")? }
+    }
+    for _ in 0..5 { seen.push("${update_text(try w.next_timeout(secs(10)))} ") }
+    w.stop()
+    js.delete_key_value("blood_r_new")?
+    again?
+    verdict(seen != "a b c CaughtUp x y z p q ", "bucket made again: watcher saw $seen")
+}
+
+/// A reader that only lost its connection must not begin again.
+priv fn resumed(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let js = c.jetstream()
+    let kv = keys(js, nats.KeyValueConfig { bucket: "blood_r_same", storage: .Memory })?
+    for key in ["a", "b"] { let _ = kv.put(key, "1")? }
+    let w = kv.watch()?
+    let seen: str = ""
+    let done: Result<(), nats.Error> = try {
+        for _ in 0..3 { seen.push("${update_text(try w.next_timeout(secs(5)))} ") }
+        for key in ["c", "d"] {
+            c.reconnect()
+            std.sys.Clock.sleep(std.time.millis(300))
+            let _ = kv.put(key, "1")?
+            seen.push("${update_text(try w.next_timeout(secs(10)))} ")
+        }
+    }
+    let more = update_text(try w.next_timeout(secs(1)))
+    w.stop()
+    js.delete_key_value("blood_r_same")?
+    done?
+    verdict(seen != "a b CaughtUp c d " || !more.contains("Timeout"), "reconnected twice: watcher saw $seen, then $more")
 }
 
 priv fn padded(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
@@ -246,13 +445,18 @@ priv fn silent(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails 
 }
 
 priv fn short_ttl(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
-    let kv = keys(js, nats.KeyValueConfig { bucket: "blood_r_key", limit_marker_ttl: secs(10), storage: .Memory })?
-    let _ = kv.create("k", "v", .Some(secs(1)))?
-    let before = kv.get("k")? is .Some(_)
-    std.sys.Clock.sleep(secs(3))
-    let after = kv.get("k")? is .Some(_)
+    let after: Vec<bool> = []
+    for history in [1u64, 5] {
+        let kv = keys(js, nats.KeyValueConfig { bucket: "blood_r_key", history, limit_marker_ttl: secs(6), storage: .Memory })?
+        let _ = kv.create("k", "v", .Some(secs(1)))?
+        std.sys.Clock.sleep(secs(3))
+        after.push(kv.get("k")? is .Some(_))
+        std.sys.Clock.sleep(secs(5))
+        after.push(kv.get("k")? is .Some(_))
+    }
     js.delete_key_value("blood_r_key")?
-    verdict(!before || after, "key with a shorter life than limit_marker_ttl: there $before, after it $after")
+    // As documented: a history makes it live longer.
+    verdict(after != [false, false, true, false], "keys to live 1 s with limit_marker_ttl of 6 s, there after 3 and 8 s, without and with history: $after")
 }
 
 priv fn run(c: nats.Conn, check: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
@@ -260,6 +464,14 @@ priv fn run(c: nats.Conn, check: str) needs { std.tasks.Tasks, std.sys.Stdio, st
     match check {
         "race-meta" => racing(js, "blood_r_meta", "a")?,
         "race-rename" => racing(js, "blood_r_name", "b")?,
+        "mixed-2" => mixed(js, false)?,
+        "mixed-3" => mixed(js, true)?,
+        "wildcard" => wildcard(js)?,
+        "no-lookup" => no_lookup(js)?,
+        "pin-expiry" => pin_expiry(js)?,
+        "forged-pin" => forged_pin(js)?,
+        "reborn" => reborn(js)?,
+        "resumed" => resumed(c)?,
         "renamed" => renamed(js)?,
         "overlap" => overlap(js)?,
         "no-direct" => no_direct(js)?,

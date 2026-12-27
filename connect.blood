@@ -166,6 +166,7 @@ priv fn new_conn(config: Config, inbox: str, secret: [u8; 32]) -> Conn {
             waiters: std.SlotMap.new<Waiter>(),
             inbox: inbox.clone(),
             inbox_ready: false,
+            hurrying: 0,
             inboxes: 0,
             secret,
             pins: Map.new(),

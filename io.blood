@@ -432,7 +432,7 @@ priv fn deliver(mut st: State, events: std.sync.Channel<Event>, move msg: Msg) {
         return
     }
     let .Some(key) = std.SlotMap.Key.from_raw<Route>(msg.sid - 1) else { return }
-    let size = msg.size
+    let size = weight_of(msg)
     let .Some(route) = st.routes.get_view(key) else { return }
     let queued = send_to(route, size, move msg)
     let last = false

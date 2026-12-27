@@ -31,6 +31,10 @@ pub struct Msg {
     priv size: u64 = 0,
 }
 
+/// What a message counts towards the limit for unread bytes. A header takes more memory than its
+/// text, which can be as short as `a:`.
+priv fn weight_of(m: Msg) -> u64 { m.size + m.headers.len() * 64 }
+
 /// The payload as text.
 pub fn Msg.text(m: Msg) -> str fails { std.Malformed } { std.bytes.to_str(m.payload)? }
 
