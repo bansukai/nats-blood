@@ -2,9 +2,8 @@
 
 A [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue groups, headers,
 request/reply, JetStream, key-value and object stores, and services, over one connection that any
-number of tasks can share. Tested with Blood 0.0.25
-and NATS server 2.11 and 2.15. [ROADMAP.md](ROADMAP.md) lists what is still missing compared with the
-Go client.
+number of tasks can share, using TCP, TLS or WebSocket. Tested with Blood 0.0.25 and NATS server 2.11
+and 2.15. [ROADMAP.md](ROADMAP.md) lists what can't match the Go client yet.
 
 ```rust
 priv fn work(conn: nats.Conn) -> str fails { nats.Error } {
@@ -72,6 +71,19 @@ When a JWT is about to expire, `conn.set_creds` replaces it for the next login.
 - **Blood's TLS has not been audited.** Its authors say not to rely on it in production yet.
 - TLS 1.3 only, and no client certificates: Blood supports neither TLS 1.2 nor the latter.
 - Without TLS, passwords and tokens are sent as plain text. NKEY secrets never leave the program.
+
+## WebSocket
+
+`ws://` and `wss://` URLs go through a WebSocket, for networks that only let HTTP pass. The port is 80
+or 443 unless given, and a path and query are kept. `Config.web` has the rest:
+
+```rust
+let config = nats.Config.from_url("wss://example.com/nats")?
+config.web = nats.WebConfig { compression: true, headers: [nats.Header { name: "Authorization", value: "Bearer ..." }] }
+```
+
+`conn.set_web_headers` replaces the headers for the next connection. The server needs a `websocket`
+section in its configuration, with `compression: true` to compress. NATS login works as usual.
 
 ## JetStream
 
@@ -173,7 +185,7 @@ blood run examples.integration.main -- nats://127.0.0.1:4222
 With `-js` after `nats:2.15`, the server also suits `examples.jetstream.main`,
 `examples.stores.main` and `examples.jetstream_reconnect.main`, which reads and writes while you restart the server.
 
-It also takes `--ca FILE`, `--creds FILE`, `--nkey FILE` and `--tls-first`.
+It also takes `--ca FILE`, `--creds FILE`, `--nkey FILE`, `--tls-first` and `--web-compress`.
 
 ## License
 

@@ -1,0 +1,189 @@
+/// WebSocket upgrade, framing and compression, mostly without a network.
+namespace nats
+
+priv const ZEROS: [u8; 32] = [0; 32]
+
+/// A frame as a server sends it: without a mask.
+priv fn frame(b0: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(b0)
+    if payload.len() < 126 {
+        out.push_byte(payload.len().to_u8())
+    } else {
+        out.push_byte(126)
+        out.push_u16_be(payload.len().to_u16())
+    }
+    out.push_bytes(payload)
+    out
+}
+
+/// Undoes the mask of the first frame in `sent`, whose payload is shorter than 126 bytes.
+priv fn unmask(sent: std.bytes.Bytes) -> Vec<u8> {
+    let n = (sent.byte(1) & 0x7f).to_u64()
+    [sent.byte(6 + i) ^ sent.byte(2 + (i & 3)) for i in 0..n]
+}
+
+priv fn feed(mut w: Web, data: [u8]) -> str fails { Error, std.Malformed } {
+    let into = std.bytes.Bytes.new()
+    w.raw_in.push_bytes(data)
+    open_frames(mut w, mut into)?
+    into.to_str()?
+}
+
+test "the accept key of RFC 6455" { assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" }
+
+test "upgrade request" {
+    let server = Server.from_url("wss://h/a/b?c=d")?
+    let text = upgrade_request(server, WebConfig { compression: true, headers: [Header { name: "X-Auth", value: "1" }] }, "KEY")?
+    assert text.starts_with("GET /a/b?c=d HTTP/1.1\r\nHost: h:443\r\n") && text.ends_with("\r\nX-Auth: 1\r\n\r\n")
+    assert text.contains("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover")
+    assert upgrade_request(server, WebConfig { path: "x" }, "KEY")?.starts_with("GET /x HTTP/1.1\r\n")
+    assert (try upgrade_request(server, WebConfig { headers: [Header { name: "A", value: "b\r\nC: d" }] }, "KEY")) is .Err(_)
+}
+
+test "upgrade answers" {
+    let good = "HTTP/1.1 101 Switching Protocols\r\nupgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: ${accept_key("k")}"
+    assert !read_upgrade(good, "k")?
+    assert read_upgrade("$good\r\nSec-WebSocket-Extensions: $NO_TAKEOVER", "k")?
+    assert (try read_upgrade("$good\r\nSec-WebSocket-Extensions: permessage-deflate", "k")) is .Err(.Unsupported(_))
+    assert (try read_upgrade(good, "other")) is .Err(.Protocol(_))
+    assert (try read_upgrade("HTTP/1.1 404 Not Found\r\n", "k")) is .Err(.Io(_))
+}
+
+test "WebSocket URLs" {
+    let plain = Server.from_url("ws://u:p@h")?
+    assert plain.websocket && !plain.tls && plain.port == 80 && plain.path == "" && plain.user == "u"
+    let full = Server.from_url("wss://[::1]:8443/nats?x=1")?
+    assert full.tls && full.host == "::1" && full.port == 8443 && full.path == "/nats?x=1"
+    assert (try Server.from_url("ws://h/#x")) is .Err(.Config(_)) && (try Server.from_url("nats://h/x")) is .Err(.Config(_))
+}
+
+test "sent frames are masked, each with its own mask" {
+    let w = new_web(ZEROS, false)
+    push_data(mut w, "hello")
+    assert w.raw_out.byte(0) == 0x82 && w.raw_out.byte(1) == 0x85 && w.raw_out.len() == 11
+    assert unmask(w.raw_out) == std.bytes.of_str("hello")
+    let first = w.raw_out.view_of().to_vec()
+    w.raw_out.clear()
+    push_data(mut w, "hello")
+    assert w.raw_out.view_of() != first.view_of() && unmask(w.raw_out) == std.bytes.of_str("hello")
+    w.raw_out.clear()
+    push_data(mut w, Vec.filled<u8>(300, 7))
+    assert w.raw_out.byte(1) == 0xfe && w.raw_out.len() == 308
+    w.raw_out.clear()
+    push_data(mut w, Vec.filled<u8>(70_000, 7))
+    assert w.raw_out.byte(1) == 0xff && w.raw_out.len() == 70_014
+}
+
+test "frames arrive in any pieces" {
+    let all_of = frame(0x02, "one ")
+    all_of.push_bytes(frame(0x89, "hi"))
+    all_of.push_bytes(frame(0x80, "message"))
+    let long = Vec.filled<u8>(200, 'x')
+    all_of.push_bytes(frame(0x82, long))
+    let w = new_web(ZEROS, false)
+    let into = std.bytes.Bytes.new()
+    for i in 0..all_of.len() {
+        w.raw_in.push_byte(all_of.byte(i))
+        open_frames(mut w, mut into)?
+    }
+    assert into.to_str()? == "one message${std.bytes.to_str(long)?}" && w.raw_in.is_empty()
+    // The ping in the middle was answered.
+    assert w.raw_out.byte(0) == 0x8a && unmask(w.raw_out) == std.bytes.of_str("hi")
+}
+
+test "compression" {
+    let w = new_web(ZEROS, true)
+    // Section 7.2.3 of RFC 7692: "Hello" whole, in two pieces, and with a final block.
+    let hello: [u8; 7] = [0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]
+    assert feed(mut w, frame(0xc2, hello))? == "Hello"
+    assert feed(mut w, frame(0x42, hello[0..3]))? == ""
+    assert feed(mut w, frame(0x80, hello[3..7]))? == "Hello"
+    let final_block: [u8; 8] = [0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x00]
+    assert feed(mut w, frame(0xc2, final_block))? == "Hello"
+    assert feed(mut w, frame(0x82, "plain"))? == "plain"
+    // What we send can be read the same way.
+    let text = std.text.join(["abc" for _ in 0..30], "")
+    push_data(mut w, text)
+    assert w.raw_out.byte(0) == 0xc2 && w.raw_out.len() < 60
+    assert feed(mut w, frame(0xc2, unmask(w.raw_out)))? == text
+    let junk: Option<str> = try feed(mut w, frame(0xc2, "junk junk"))
+    assert junk is .None
+}
+
+test "closing" {
+    let w = new_web(ZEROS, false)
+    assert feed(mut w, frame(0x88, [3, 232]))? == ""
+    assert w.close_received && w.raw_out.byte(0) == 0x88 && unmask(w.raw_out) == [3, 232]
+    let size = w.raw_out.len()
+    push_close(mut w, 1000)
+    assert w.raw_out.len() == size
+}
+
+test "broken frames are refused" {
+    for bad in [frame(0x92, "x"), frame(0x80, "x"), frame(0xc2, "x"), frame(0x83, "x"), frame(0x09, "x"), frame(0x8b, "x")] {
+        let w = new_web(ZEROS, false)
+        let got: Option<str> = try feed(mut w, bad)
+        assert got is .None
+    }
+    let w = new_web(ZEROS, false)
+    let into = std.bytes.Bytes.new()
+    w.raw_in.push_bytes([0x82, 0x81, 0, 0, 0, 0, 'x'])
+    assert (try open_frames(mut w, mut into)) is .Err(.Protocol(_))
+    w = new_web(ZEROS, false)
+    w.raw_in.push_bytes([0x82, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    assert (try open_frames(mut w, mut into)) is .Err(.Protocol(_))
+}
+
+/// Logs in one client through a WebSocket and hangs up at its next frame. Returns its HTTP request.
+priv fn serve_web(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = std.bytes.Bytes.new()
+    while !request.view_of().ends_with("\r\n\r\n") {
+        if std.sys.Net.recv_upto(fd, mut request, 65_536)? == 0 { break }
+    }
+    let text = request.to_str()?
+    let mark = "Sec-WebSocket-Key: "
+    let at = (text.find(mark) ?? 0) + mark.len()
+    let answer = std.bytes.Bytes.new()
+    answer.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key(text[at..at + 24])}\r\n\r\n")
+    // The first frame comes in the same packet as the answer.
+    answer.push_bytes(frame(0x82, "INFO {}\r\n"))
+    std.sys.Net.send(fd, answer)?
+    let rest = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut rest, 65_536)?
+    std.sys.Net.send(fd, frame(0x82, "PONG\r\n"))?
+    let _ = std.sys.Net.recv_upto(fd, mut rest, 65_536)?
+    text
+}
+
+priv fn serve_web_twice(listener: std.os.Fd) -> (str, str) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let first = serve_web(listener)?
+    (first, serve_web(listener)?)
+}
+
+priv fn change_headers(c: Conn) -> bool fails { Error } {
+    c.set_web_headers([Header { name: "X-Token", value: "new" }])
+    c.publish("hang.up", "")?
+    let lost = c.next_event() is .Some(.Disconnected(_))
+    lost && c.next_event() is .Some(.Connected { .. })
+}
+
+test "changed headers are used for the next connection" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let config = Config.from_url("ws://127.0.0.1:${std.sys.Net.local_port(listener)?}/nats")?
+        config.web.headers = [Header { name: "X-Token", value: "old" }]
+        config.reconnect_wait = std.time.millis(50)
+        let (ok, seen) = scope {
+            let server = fork { serve_web_twice(listener) ?? ("", "") }
+            let got: Result<Result<bool, Error>, Error> = try connect(config) { c => try change_headers(c) }
+            (got, server.join_ok())
+        }
+        assert ok == .Ok(.Ok(true))
+        assert seen.0.starts_with("GET /nats HTTP/1.1\r\n") && seen.0.contains("\r\nX-Token: old\r\n")
+        assert seen.1.contains("\r\nX-Token: new\r\n") && !seen.1.contains("old")
+    }
+}

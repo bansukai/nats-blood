@@ -1,7 +1,7 @@
 /// Command-line settings shared by the examples.
 namespace examples
 
-pub const USAGE: str = "[URLS] [--ca FILE] [--creds FILE] [--nkey FILE] [--tls-first]"
+pub const USAGE: str = "[URLS] [--ca FILE] [--creds FILE] [--nkey FILE] [--tls-first] [--web-compress]"
 
 /// Reads a config from the arguments. Anything unknown is returned as it is.
 pub fn settings() -> (nats.Config, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
@@ -18,6 +18,10 @@ pub fn settings() -> (nats.Config, Vec<str>) needs { std.sys.Env, std.sys.Fs } f
             "--tls-first" => {
                 config.tls.handshake_first = true
                 config.tls.required = true
+                continue(i + 1)
+            }
+            "--web-compress" => {
+                config.web.compression = true
                 continue(i + 1)
             }
             arg => {

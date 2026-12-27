@@ -83,7 +83,7 @@ priv fn pool_discover(mut p: Pool, addresses: Vec<str>) {
             // Expect the same protection as from the server that told us. Certificates rarely
             // name IP addresses, so check for the name we already trust.
             let current = p.list[last].server
-            let server = Server { tls: current.tls, ..found.clone() }
+            let server = Server { tls: current.tls, websocket: current.websocket, ..found.clone() }
             if parse_ip(server.host) is .Some(_) {
                 server.tls_name = if current.tls_name.len() > 0 { current.tls_name.clone() } else { current.host.clone() }
             }

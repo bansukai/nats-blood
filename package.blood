@@ -1,5 +1,5 @@
-/// A core NATS client in pure Blood that tasks can share: publish, subscribe, queue groups, headers and
-/// request/reply over TCP or TLS.
+/// A NATS client in pure Blood that tasks can share: publish, subscribe, request/reply, JetStream,
+/// key-value and object stores, and services, over TCP, TLS or WebSocket.
 Package {
     name: "nats"
     version: "0.1.0"

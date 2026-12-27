@@ -1,9 +1,12 @@
-/// A non-blocking socket, plain or encrypted. Only this file knows which.
+/// A non-blocking socket, plain or encrypted, with or without WebSocket framing. Only this file
+/// knows which. The `net_` functions are the part below WebSocket.
 namespace nats
 
 priv const READ_CHUNK: u64 = 65_536
 /// Plain bytes encrypted at a time. If the connection breaks, at most this much is lost unsent.
 priv const SEAL_CHUNK: u64 = 65_536
+/// Plain bytes in a WebSocket frame. Servers limit the size of what they decompress.
+priv const FRAME_CHUNK: u64 = 32_768
 
 priv linear struct Wire {
     fd: std.os.Fd,
@@ -11,10 +14,11 @@ priv linear struct Wire {
     /// Bytes to and from the socket when they differ from what callers see.
     raw_in: std.bytes.Bytes,
     raw_out: std.bytes.Bytes,
+    web: Option<Web>,
 }
 
 priv fn new_wire(move fd: std.os.Fd) -> Wire {
-    Wire { fd: move fd, tls: .None, raw_in: std.bytes.Bytes.new(), raw_out: std.bytes.Bytes.new() }
+    Wire { fd: move fd, tls: .None, raw_in: std.bytes.Bytes.new(), raw_out: std.bytes.Bytes.new(), web: .None }
 }
 
 priv fn close_wire(move w: Wire) needs { std.sys.Net } {
@@ -26,9 +30,9 @@ priv fn close_wire(move w: Wire) needs { std.sys.Net } {
 priv fn tls_error(err: tls.Error) -> Error { Error.Tls(std.text.show(err)) }
 
 /// Sends bytes of `data` from `at`. Returns how many were taken, or `.None` if the socket is full.
-priv fn wire_send(mut w: Wire, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+priv fn net_send(mut w: Wire, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
     if w.tls is .None { return send_raw(w.fd, data, at)? }
-    if !wire_flush(mut w)? { return .None }
+    if !net_flush(mut w)? { return .None }
     let n = std.num.min<u64>(data.len() - at, SEAL_CHUNK)
     let failed: Option<tls.Error> = .None
     match move std.mem.replace(mut w.tls, .None) {
@@ -50,7 +54,7 @@ priv fn send_raw(fd: std.os.Fd, data: std.bytes.Bytes, at: u64) -> Option<u64> n
 }
 
 /// Sends encrypted bytes that are still waiting. Returns whether all are gone.
-priv fn wire_flush(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+priv fn net_flush(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
     let at: u64 = 0
     while at < w.raw_out.len() {
         let sent = send_raw(w.fd, w.raw_out, at)?
@@ -66,7 +70,7 @@ priv fn wire_flush(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
 
 /// Reads what has arrived, at most 64 KiB. Returns how much came over the network: `.None` if
 /// nothing, 0 if the server hung up. Encrypted data may take several reads to yield any bytes.
-priv fn wire_recv(mut w: Wire, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Error } {
+priv fn net_recv(mut w: Wire, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Error } {
     if w.tls is .None { return recv_raw(w.fd, mut into)? }
     let got = recv_raw(w.fd, mut w.raw_in)?
     if !(got is .Some(_)) { return .None }
@@ -106,14 +110,14 @@ priv fn open_records(mut w: Wire, mut into: std.bytes.Bytes) -> bool needs { std
     }
     if failed is .Some(err) {
         // Tells the server why; the connection is over either way.
-        let _ = wire_flush(mut w) catch { _ => fail tls_error(err) }
+        let _ = net_flush(mut w) catch { _ => fail tls_error(err) }
         fail tls_error(err)
     }
     closed
 }
 
 /// Closes this side only. Returns false if that has to wait for the socket.
-priv fn wire_hang_up(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+priv fn net_hang_up(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
     match move std.mem.replace(mut w.tls, .None) {
         .Some(session) => {
             session.close_notify_in_place(mut w.raw_out)
@@ -121,9 +125,77 @@ priv fn wire_hang_up(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } 
         }
         .None => (),
     }
-    if !wire_flush(mut w)? { return false }
+    if !net_flush(mut w)? { return false }
     try { std.sys.Net.shutdown_write(w.fd)? } catch { err => fail io_error(err) }
     true
+}
+
+// With WebSocket framing if there is any
+
+/// Sends bytes of `data` from `at`. Returns how many were taken, or `.None` if the socket is full.
+priv fn wire_send(mut w: Wire, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    if w.web is .None { return net_send(mut w, data, at)? }
+    if !flush_frames(mut w)? { return .None }
+    let n = std.num.min<u64>(data.len() - at, FRAME_CHUNK)
+    if std.mem.replace(mut w.web, .None) is .Some(web) {
+        push_data(mut web, data.view_of()[at..at + n])
+        w.web = .Some(web)
+    }
+    .Some(n)
+}
+
+/// Hands waiting frames to the layer below. Returns whether all are gone.
+priv fn flush_frames(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    let .Some(web) = std.mem.replace(mut w.web, .None) else { return true }
+    let at: u64 = 0
+    let outcome: Result<(), Error> = try {
+        while at < web.raw_out.len() {
+            let .Some(n) = net_send(mut w, web.raw_out, at)? else { break }
+            at += n
+        }
+    }
+    web.raw_out.consume(at)
+    let done = web.raw_out.is_empty()
+    w.web = .Some(web)
+    outcome?
+    done
+}
+
+/// Sends framed and encrypted bytes that are still waiting. Returns whether all are gone.
+priv fn wire_flush(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    if !flush_frames(mut w)? { return false }
+    net_flush(mut w)?
+}
+
+/// Reads what has arrived; see [[net_recv]].
+priv fn wire_recv(mut w: Wire, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    let .Some(web) = std.mem.replace(mut w.web, .None) else { return net_recv(mut w, mut into)? }
+    let before = into.len()
+    let got: Option<u64> = .None
+    let outcome: Result<(), Error> = try {
+        // The first frames may have come together with the answer to the upgrade.
+        open_frames(mut web, mut into)?
+        if into.len() > before {
+            got = .Some(into.len() - before)
+        } else {
+            got = net_recv(mut w, mut web.raw_in)?
+            open_frames(mut web, mut into)?
+        }
+    }
+    if web.close_received { got = .Some(0) }
+    w.web = .Some(web)
+    outcome?
+    got
+}
+
+/// Closes this side only. Returns false if that has to wait for the socket.
+priv fn wire_hang_up(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    if std.mem.replace(mut w.web, .None) is .Some(web) {
+        push_close(mut web, 1000)
+        w.web = .Some(web)
+        if !flush_frames(mut w)? { return false }
+    }
+    net_hang_up(mut w)?
 }
 
 // With a deadline, for logging in
@@ -152,15 +224,42 @@ priv fn write_all(mut w: Wire, data: std.bytes.Bytes, deadline: u64) needs { std
     }
 }
 
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail Error.Io("no random bytes available") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// Uses WebSocket framing from here on.
+priv fn start_web(mut w: Wire, server: Server, config: WebConfig, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let nonce = std.sys.Random.bytes(16) catch { _ => fail Error.Io("no random bytes available") }
+    let key = std.enc.base64_str(nonce, .Standard)
+    let request = std.bytes.Bytes.new()
+    defer request.zeroize()
+    request.push_str(upgrade_request(server, config, key)?)
+    write_all(mut w, request, deadline)?
+    let answer = std.bytes.Bytes.new()
+    loop {
+        read_some(mut w, mut answer, deadline)?
+        let end = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
+        if end < answer.len() {
+            let web = new_web(random_32()?, read_upgrade(answer.view_of()[0..end], key)? && config.compression)
+            web.raw_in.push_bytes(answer.view_of()[end + 4..])
+            w.web = .Some(web)
+            return
+        }
+        if answer.len() > MAX_UPGRADE_ANSWER { fail .Protocol("answer to WebSocket upgrade is too long") }
+    }
+}
+
 /// Encrypts the connection from here on, checking the server's certificate against `name`.
 priv fn start_tls(mut w: Wire, name: str, config: TlsConfig, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let roots = try {
         if config.roots.len() > 0 { tls.TrustStore.from_pem(config.roots)? } else { tls.TrustStore.system()? }
     } catch { err => fail tls_error(err) }
     let server_name = tls.ServerName.parse(name) catch { _ => fail Error.Tls("invalid server name") }
-    let raw = std.sys.Random.bytes(32) catch { _ => fail Error.Io("no random bytes available") }
-    let seed: [u8; 32] = [0; 32]
-    for i in 0..32 { seed[i] = raw[i] }
+    let seed = random_32()?
     let client = tls.ClientConfig { server_name, roots: move roots }
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()

@@ -84,12 +84,14 @@ priv struct Hello {
 priv fn handshake(mut w: Wire, config: Config, server: Server, deadline: u64) -> Hello needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     try { std.sys.Net.set_nonblocking(w.fd, true)? } catch { err => fail io_error(err) }
     let name = if server.tls_name.len() > 0 { server.tls_name } else { server.host }
-    if config.tls.handshake_first { start_tls(mut w, name, config.tls, deadline)? }
+    // A WebSocket is encrypted from the start or not at all.
+    if config.tls.handshake_first || (server.websocket && (server.tls || config.tls.required)) { start_tls(mut w, name, config.tls, deadline)? }
+    if server.websocket { start_web(mut w, server, config.web, deadline)? }
     let h = Hello { info: ServerInfo {}, rx: std.bytes.Bytes.new(), rx_pos: 0 }
     let .Info(info) = read_frame(mut w, mut h, deadline)? else { fail .Protocol("server did not start with INFO") }
     h.info = info
     let encrypt = config.tls.required || server.tls || h.info.tls_required
-    if encrypt && w.tls is .None {
+    if encrypt && !server.websocket && w.tls is .None {
         if !h.info.tls_required && !h.info.tls_available { fail .Tls("server does not offer TLS") }
         // Anything here was sent unencrypted, perhaps by someone in between.
         if h.rx.len() > h.rx_pos { fail .Protocol("server sent data before starting TLS") }
@@ -147,6 +149,7 @@ priv fn new_conn(config: Config, inbox: str) -> Conn {
             info: ServerInfo { headers: true },
             server: "",
             creds: config.creds.clone(),
+            web_headers: config.web.headers.clone(),
             online: false,
             renew: false,
             routes: std.SlotMap.new<Route>(),

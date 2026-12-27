@@ -91,6 +91,7 @@ priv linear struct State {
     server: str,
     /// What to log in with next time.
     creds: Option<Creds>,
+    web_headers: Vec<Header>,
     /// While false, only publishes and PINGs are queued: subscriptions are sent on reconnecting.
     online: bool,
     /// Set by [[Conn.reconnect]].
@@ -487,6 +488,9 @@ pub fn Conn.server(c: Conn) -> str { c.state.with { mut st => st.server.clone() 
 /// Uses new credentials from the next login on, for example when a JWT is about to expire. Call
 /// [[Conn.reconnect]] to use them now.
 pub fn Conn.set_creds(c: Conn, creds: Creds) { c.state.with { mut st => st.creds = .Some(creds.clone()) } }
+
+/// Replaces [[WebConfig.headers]] from the next connection on, as when a proxy's token expires.
+pub fn Conn.set_web_headers(c: Conn, headers: Vec<Header>) { c.state.with { mut st => st.web_headers = headers.clone() } }
 
 /// Drops the current connection and makes a new one, for example to spread clients again after a
 /// cluster has grown. Does not wait for it.

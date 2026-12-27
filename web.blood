@@ -1,0 +1,219 @@
+/// WebSocket: HTTP upgrade, framing and compression, as in RFC 6455 and RFC 7692. This file only
+/// turns bytes into other bytes; [[Wire]] moves them.
+namespace nats
+
+priv const WEB_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+priv const NO_TAKEOVER: str = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+/// Longest answer to the upgrade request, and largest message, that we accept.
+priv const MAX_UPGRADE_ANSWER: u64 = 16_384
+priv const MAX_WEB_MESSAGE: u64 = 67_108_864
+/// Smaller pieces are not worth compressing.
+priv const MIN_SQUEEZE: u64 = 64
+
+priv const CONTINUED: u8 = 0
+priv const TEXT: u8 = 1
+priv const BINARY: u8 = 2
+priv const CLOSE: u8 = 8
+priv const PING: u8 = 9
+priv const PONG: u8 = 10
+
+priv struct Web {
+    /// Makes masks unpredictable, which protects old proxies from being tricked by our data.
+    seed: [u8; 32],
+    frames: u64,
+    raw_in: std.bytes.Bytes,
+    raw_out: std.bytes.Bytes,
+    compress: bool,
+    /// The compressed message being received.
+    parts: std.bytes.Bytes,
+    in_message: bool,
+    squeezed: bool,
+    close_sent: bool,
+    close_received: bool,
+}
+
+priv fn new_web(seed: [u8; 32], compress: bool) -> Web {
+    Web {
+        seed,
+        frames: 0,
+        raw_in: std.bytes.Bytes.new(),
+        raw_out: std.bytes.Bytes.new(),
+        compress,
+        parts: std.bytes.Bytes.new(),
+        in_message: false,
+        squeezed: false,
+        close_sent: false,
+        close_received: false,
+    }
+}
+
+// Upgrade
+
+/// The request that turns an HTTP connection into a WebSocket. `key` is random.
+priv fn upgrade_request(server: Server, web: WebConfig, key: str) -> str fails { Error } {
+    let path: str = if web.path.len() > 0 { web.path.clone() } else { server.path.clone() }
+    if !path.starts_with("/") { path = "/$path" }
+    if has_blank_or_control(path) { fail Error.Config("WebSocket path contains whitespace or control characters") }
+    let out = "GET $path HTTP/1.1\r\nHost: ${server.address()}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n"
+    if web.compression { out.push("Sec-WebSocket-Extensions: $NO_TAKEOVER\r\n") }
+    for h in web.headers {
+        check_header(h)?
+        out.push("${h.name}: ${h.value}\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+priv fn accept_key(key: str) -> str { std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("$key$WEB_GUID")), .Standard) }
+
+/// Checks the server's answer, up to its empty line. Returns whether to compress.
+priv fn read_upgrade(head: [u8], key: str) -> bool fails { Error } {
+    let text = std.bytes.to_str(head) catch { _ => fail Error.Protocol("invalid answer to WebSocket upgrade") }
+    let lines = text.split("\r\n")
+    if !lines[0].starts_with("HTTP/1.1 101") {
+        // Only the status line: the rest may be a whole web page.
+        fail .Io("server refused the WebSocket: ${lines[0]}")
+    }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? 0
+        if colon > 0 { headers.push(Header { name: lines[i][0..colon].trim(), value: lines[i][colon + 1..].trim() }) }
+    }
+    let upgrade = find_header(headers, "Upgrade") ?? ""
+    let connection = find_header(headers, "Connection") ?? ""
+    let accepted = find_header(headers, "Sec-WebSocket-Accept") ?? ""
+    if !mentions(upgrade, "websocket") || !mentions(connection, "upgrade") || accepted != accept_key(key) {
+        fail .Protocol("server did not accept the WebSocket correctly")
+    }
+    let extensions = find_header(headers, "Sec-WebSocket-Extensions") ?? ""
+    if !mentions(extensions, "permessage-deflate") { return false }
+    if !mentions(extensions, "server_no_context_takeover") || !mentions(extensions, "client_no_context_takeover") {
+        fail .Unsupported("server insists on WebSocket compression with context takeover")
+    }
+    true
+}
+
+// Sending
+
+/// Adds a frame to what has to be sent.
+priv fn push_frame(mut w: Web, kind: u8, squeezed: bool, payload: [u8]) {
+    w.raw_out.push_byte(0x80 | (if squeezed { 0x40 } else { 0 }) | kind)
+    let n = payload.len()
+    if n < 126 {
+        w.raw_out.push_byte(0x80 | n.to_u8())
+    } else if n < 65_536 {
+        w.raw_out.push_byte(0x80 | 126)
+        w.raw_out.push_u16_be(n.to_u16())
+    } else {
+        w.raw_out.push_byte(0x80 | 127)
+        w.raw_out.push_u64_be(n)
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(w.seed)
+    h.update(std.bytes.of_str("${w.frames}"))
+    let digest = h.finish()
+    w.frames += 1
+    for i in 0..4 { w.raw_out.push_byte(digest[i]) }
+    w.raw_out.reserve(n)
+    for i in 0..n { w.raw_out.push_byte(payload[i] ^ digest[i & 3]) }
+}
+
+/// Adds a piece of the NATS stream to what has to be sent.
+priv fn push_data(mut w: Web, data: [u8]) {
+    if w.compress && data.len() >= MIN_SQUEEZE {
+        let small = std.compress.deflate.deflate_level(data, 1)
+        // Marks the end after a final block, see section 7.2.3.4 of RFC 7692.
+        small.push(0)
+        if small.len() < data.len() {
+            push_frame(mut w, BINARY, true, small)
+            return
+        }
+    }
+    push_frame(mut w, BINARY, false, data)
+}
+
+/// Says that we are done, once.
+priv fn push_close(mut w: Web, code: u64) {
+    if w.close_sent { return }
+    w.close_sent = true
+    push_frame(mut w, CLOSE, false, [(code / 256).to_u8(), (code % 256).to_u8()])
+}
+
+// Receiving
+
+/// Takes every complete frame from `raw_in`, adding the data to `into` and answers to `raw_out`.
+priv fn open_frames(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
+    let at: u64 = 0
+    while !w.close_received {
+        let have = w.raw_in.len() - at
+        if have < 2 { break }
+        let b0 = w.raw_in.byte(at)
+        let b1 = w.raw_in.byte(at + 1)
+        if b1 & 0x80 != 0 { fail .Protocol("server sent a masked WebSocket frame") }
+        let head: u64 = 2
+        let n = (b1 & 0x7f).to_u64()
+        if n >= 126 {
+            let wide: u64 = if n == 126 { 2 } else { 8 }
+            if have < 2 + wide { break }
+            n = 0
+            for i in 0..wide {
+                if n > MAX_WEB_MESSAGE { fail .Protocol("WebSocket frame is too large") }
+                n = n * 256 + w.raw_in.byte(at + 2 + i).to_u64()
+            }
+            head = 2 + wide
+        }
+        if n > MAX_WEB_MESSAGE { fail .Protocol("WebSocket frame is too large") }
+        if have < head + n { break }
+        let payload = w.raw_in.view_of()[at + head..at + head + n].to_vec()
+        at += head + n
+        take_frame(mut w, b0, payload, mut into)?
+    }
+    w.raw_in.consume(at)
+}
+
+priv fn take_frame(mut w: Web, b0: u8, payload: Vec<u8>, mut into: std.bytes.Bytes) fails { Error } {
+    let last = b0 & 0x80 != 0
+    let squeezed = b0 & 0x40 != 0
+    let kind = b0 & 0x0f
+    if b0 & 0x30 != 0 { fail .Protocol("unknown WebSocket extension") }
+    if kind >= CLOSE {
+        if !last || squeezed || payload.len() > 125 { fail .Protocol("invalid WebSocket control frame") }
+        if kind == PING {
+            if !w.close_sent { push_frame(mut w, PONG, false, payload) }
+        } else if kind == CLOSE {
+            w.close_received = true
+            push_close(mut w, 1000)
+        } else if kind != PONG {
+            fail .Protocol("unknown WebSocket frame")
+        }
+        return
+    }
+    if kind == CONTINUED {
+        if !w.in_message || squeezed { fail .Protocol("unexpected WebSocket continuation") }
+    } else if kind == TEXT || kind == BINARY {
+        if w.in_message { fail .Protocol("WebSocket message inside another one") }
+        if squeezed && !w.compress { fail .Protocol("unexpected WebSocket compression") }
+        w.squeezed = squeezed
+    } else {
+        fail .Protocol("unknown WebSocket frame")
+    }
+    w.in_message = !last
+    if !w.squeezed {
+        into.push_bytes(payload)
+        return
+    }
+    if w.parts.len() + payload.len() > MAX_WEB_MESSAGE { fail .Protocol("WebSocket message is too large") }
+    w.parts.push_bytes(payload)
+    if last { inflate_parts(mut w, mut into)? }
+}
+
+priv fn inflate_parts(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
+    // What the sender left out, and an empty final block so that decompression ends.
+    w.parts.push_bytes([0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff])
+    let options = std.compress.deflate.Options { max_out: MAX_WEB_MESSAGE }
+    let got = std.compress.deflate.inflate_consumed(w.parts, options, std.compress.deflate.WINDOW) catch {
+        _ => fail Error.Protocol("invalid WebSocket compression")
+    }
+    into.push_bytes(got.bytes)
+    w.parts.clear()
+}

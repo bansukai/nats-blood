@@ -138,8 +138,8 @@ priv fn find_link(mut io: Io, c: Conn, config: Config, mut pool: Pool) -> Link n
         }
         if gave_up(mut io, c, config) { fail .Closed }
         let server = pool_next(mut pool)
-        let creds = c.state.with { mut st => st.creds.clone() }
-        match move (try open_link(server, Config { creds, ..config.clone() })) {
+        let (creds, headers) = c.state.with { mut st => (st.creds.clone(), st.web_headers.clone()) }
+        match move (try open_link(server, Config { creds, web: WebConfig { headers, ..config.web.clone() }, ..config.clone() })) {
             .Ok(link) => {
                 pool_accepted(mut pool)
                 return link
