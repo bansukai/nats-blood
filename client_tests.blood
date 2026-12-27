@@ -1,0 +1,154 @@
+/// Client behaviour over an in-memory network. The fake server's bytes are staged up front.
+namespace nats
+
+priv const HELLO: str = "INFO {\"version\":\"test\",\"max_payload\":64,\"headers\":true}\r\nPONG\r\n"
+
+priv layer TestNet = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed,
+}
+
+priv fn take(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Net.readable(fd)? > 0 {
+        if std.sys.Net.recv_upto(fd, mut buf, 4096)? == 0 { break }
+    }
+    buf.to_str()?
+}
+
+priv fn sim_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { Error } {
+    std.sim.SimNet.pair() catch { err => fail io_error(err) }
+}
+
+priv fn open_with(greeting: str, config: Config) -> (Client, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let (near, far) = sim_pair()?
+    try { std.sys.Net.send(far, greeting)? } catch { _ => assert false }
+    let client = start(move near, config, deadline_after(1_000)) catch {
+        err => {
+            std.sys.Net.close_quiet(move far)
+            fail err
+        }
+    }
+    (client, far)
+}
+
+priv fn shut(move c: Client, move far: std.os.Fd) needs { std.sys.Net } {
+    c.close()
+    std.sys.Net.close_quiet(move far)
+}
+
+priv fn refusal(greeting: str) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let (c, far) = open_with(greeting, Config {})?
+        shut(move c, move far)
+        .None
+    } catch { err => .Some(err) }
+}
+
+test "handshake sends CONNECT then PING" {
+    provide { TestNet } {
+        let (c, far) = open_with(HELLO, Config { token: "s3cret" })?
+        defer shut(move c, move far)
+        let sent = take(far)?
+        assert sent.starts_with("CONNECT {") && sent.ends_with("}\r\nPING\r\n")
+        assert sent.contains("\"auth_token\":\"s3cret\"")
+        assert c.server_info().version == "test"
+    }
+}
+
+test "refused connections" {
+    provide { TestNet } {
+        assert refusal("INFO {}\r\n-ERR 'Authorization Violation'\r\n") == .Some(.Auth("Authorization Violation"))
+        assert refusal("INFO {\"tls_required\":true}\r\n") is .Some(.Unsupported(_))
+        assert refusal("PING\r\n") is .Some(.Protocol(_))
+        assert refusal("INFO {}\r\n") is .Some(.Timeout(_))
+    }
+}
+
+test "messages are routed to their own subscription" {
+    provide { TestNet } {
+        let (c, far) = open_with(HELLO, Config {})?
+        defer shut(move c, move far)
+        let a = c.subscribe("a")?
+        let b = c.queue_subscribe("b.*", "q")?
+        let _ = take(far)?
+        std.sys.Net.send(far, "MSG a 1 1\r\n1\r\nPING\r\nMSG zz 99 1\r\nx\r\nMSG b.c 2 1\r\n2\r\n")?
+        let .Some(second) = c.next(b, 100)? else { assert false; return }
+        assert second.text()? == "2"
+        let .Some(first) = c.next(a, 0)? else { assert false; return }
+        assert first.text()? == "1"
+        assert take(far)? == "PONG\r\n"
+        assert c.next(a, 10)? is .None
+        assert !c.is_closed()
+    }
+}
+
+test "a message split across a timeout is not lost" {
+    provide { TestNet } {
+        let (c, far) = open_with(HELLO, Config {})?
+        defer shut(move c, move far)
+        let a = c.subscribe("a")?
+        std.sys.Net.send(far, "MSG a 1 5\r\nhe")?
+        assert c.next(a, 10)? is .None
+        std.sys.Net.send(far, "llo\r\n")?
+        let .Some(m) = c.next(a, 10)? else { assert false; return }
+        assert m.text()? == "hello"
+    }
+}
+
+test "a slow subscription drops new messages and counts them" {
+    provide { TestNet } {
+        let (c, far) = open_with(HELLO, Config { max_pending_msgs: 1 })?
+        defer shut(move c, move far)
+        let a = c.subscribe("a")?
+        std.sys.Net.send(far, "MSG a 1 1\r\n1\r\nMSG a 1 1\r\n2\r\nPONG\r\n")?
+        c.flush(100)?
+        assert c.dropped(a) == 1
+        let .Some(m) = c.next(a, 0)? else { assert false; return }
+        assert m.text()? == "1"
+    }
+}
+
+test "request takes the reply and cleans up" {
+    provide { TestNet } {
+        let (c, far) = open_with(HELLO, Config {})?
+        defer shut(move c, move far)
+        let _ = take(far)?
+        std.sys.Net.send(far, "MSG _INBOX.x 1 2\r\nok\r\nHMSG _INBOX.y 2 16 16\r\nNATS/1.0 503\r\n\r\n\r\n")?
+        assert c.request("svc", "hi", 100)?.text()? == "ok"
+        let sent = take(far)?
+        assert sent.starts_with("SUB _INBOX.") && sent.contains(" 1\r\nUNSUB 1 1\r\nPUB svc _INBOX.")
+        assert (try c.request("svc", "hi", 100)) is .Err(.NoResponders)
+        let _ = take(far)?
+        assert (try c.request("svc", "hi", 10)) is .Err(.Timeout(_))
+        assert take(far)?.ends_with("UNSUB 3\r\n")
+        assert c.inboxes.len() == 0 && !c.is_closed()
+    }
+}
+
+test "bad publishes send nothing" {
+    provide { TestNet } {
+        let (c, far) = open_with(HELLO, Config {})?
+        defer shut(move c, move far)
+        let _ = take(far)?
+        let big: Vec<u8> = Vec.filled(65, 0)
+        assert (try c.publish("a", big)) == .Err(.PayloadTooLarge { size: 65, max: 64 })
+        assert (try c.publish("a.*", "")) is .Err(.Invalid(_))
+        assert (try c.publish_with_headers("a", [Header { name: "k", value: "\n" }], "")) is .Err(.Invalid(_))
+        c.publish("a", "ok")?
+        assert take(far)? == "PUB a 2\r\nok\r\n"
+    }
+}
+
+test "permission errors keep the connection, other server errors end it" {
+    provide { TestNet } {
+        let (c, far) = open_with(HELLO, Config {})?
+        defer shut(move c, move far)
+        std.sys.Net.send(far, "-ERR 'Permissions Violation for Publish to \"a\"'\r\n")?
+        assert (try c.flush(100)) is .Err(.Server(_))
+        assert !c.is_closed()
+        std.sys.Net.send(far, "-ERR 'Stale Connection'\r\n")?
+        assert (try c.flush(100)) is .Err(.Server(_))
+        assert c.is_closed()
+        assert (try c.publish("a", "")) == .Err(.Closed)
+    }
+}

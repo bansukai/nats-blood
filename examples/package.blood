@@ -1,0 +1,5 @@
+Package {
+    name: "examples"
+    entry: "examples.integration.main"
+    deps: [Dep { name: "nats", caps: [.Clock, .Net, .Random] }]
+}

@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/hello
+/integration
+
+# Machine-specific link to the installed Blood skill
+/.claude/skills/blood

@@ -1,0 +1,320 @@
+/// The NATS client protocol: subject rules, command encoding and an incremental parser.
+/// Nothing here does I/O.
+namespace nats
+
+/// `INFO` carries cluster URLs, so it may be far longer than the server's 4 KiB control line.
+priv const MAX_LINE: u64 = 1_048_576
+/// The largest `max_payload` a NATS server accepts.
+priv const MAX_MESSAGE: u64 = 67_108_864
+priv const HEADER_VERSION: str = "NATS/1.0"
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// A received message.
+@derive(Eq, Show)
+pub struct Msg {
+    pub subject: str,
+    /// Where to send a reply; empty if none is expected.
+    pub reply: str,
+    pub headers: Vec<Header>,
+    /// Status from the header line, such as 503 for no responders; 0 if absent.
+    pub status: u64,
+    pub payload: Vec<u8>,
+    priv sid: u64,
+}
+
+/// The payload as text.
+pub fn Msg.text(m: Msg) -> str fails { std.Malformed } { std.bytes.to_str(m.payload)? }
+
+/// The first header with this name, ignoring ASCII case.
+pub fn Msg.header(m: Msg, name: str) -> Option<str> {
+    for h in m.headers {
+        if std.bytes.eq_ignore_ascii_case(h.name, 0, h.name.len(), name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+/// What the server said about itself in `INFO`.
+@derive(std.Json, Eq, Show)
+pub struct ServerInfo {
+    pub server_id: str = "",
+    pub server_name: str = "",
+    pub version: str = "",
+    pub max_payload: u64 = 1_048_576,
+    pub headers: bool = false,
+    pub auth_required: bool = false,
+    pub tls_required: bool = false,
+}
+
+@derive(std.Json)
+priv struct ConnectOptions {
+    verbose: bool = false,
+    pedantic: bool = false,
+    tls_required: bool = false,
+    @std.Json(omit_empty) user: str = "",
+    @std.Json(omit_empty) pass: str = "",
+    @std.Json(omit_empty) auth_token: str = "",
+    @std.Json(omit_empty) name: str = "",
+    lang: str = "blood",
+    version: str = "0.1.0",
+    protocol: u64 = 1,
+    echo: bool = true,
+    headers: bool = true,
+    no_responders: bool = true,
+}
+
+@derive(Eq, Show)
+priv enum Frame {
+    Info(ServerInfo),
+    Message(Msg),
+    Ping,
+    Pong,
+    Ok,
+    Err(str),
+}
+
+// Subjects and headers
+
+/// Checks a subject. Wildcards (`*` for one token, `>` for the rest) are for subscribing only.
+priv fn check_subject(subject: str, wildcards: bool) fails { Error } {
+    let bs: [u8] = subject
+    if bs.len() == 0 { fail Error.Invalid("subject is empty") }
+    let start: u64 = 0
+    for i in 0..bs.len() + 1 {
+        if i < bs.len() && bs[i] != '.' {
+            if bs[i] <= ' ' || bs[i] == 127 {
+                fail Error.Invalid("subject contains whitespace or control characters")
+            }
+            continue
+        }
+        if i == start { fail Error.Invalid("subject has an empty token") }
+        if i - start == 1 && (bs[start] == '*' || bs[start] == '>') {
+            if !wildcards { fail Error.Invalid("cannot publish to a wildcard subject") }
+            if bs[start] == '>' && i != bs.len() { fail Error.Invalid("> must be the last token") }
+        }
+        start = i + 1
+    }
+}
+
+priv fn check_queue(queue: str) fails { Error } {
+    if queue.len() == 0 || has_blank_or_control(queue) {
+        fail Error.Invalid("queue name is empty or contains whitespace")
+    }
+}
+
+/// Rejects anything that could smuggle in another header.
+priv fn check_header(h: Header) fails { Error } {
+    let name: [u8] = h.name
+    if name.len() == 0 { fail Error.Invalid("header name is empty") }
+    for i in 0..name.len() {
+        if name[i] <= ' ' || name[i] >= 127 || name[i] == ':' { fail Error.Invalid("invalid header name") }
+    }
+    let value: [u8] = h.value
+    for i in 0..value.len() {
+        if value[i] == '\r' || value[i] == '\n' { fail Error.Invalid("header value contains a line break") }
+    }
+}
+
+// Encoding
+
+priv fn encode_connect(mut out: std.bytes.Bytes, config: Config) {
+    out.push_str("CONNECT ")
+    out.push_str(std.json.encode(ConnectOptions {
+        user: config.user.clone(),
+        pass: config.password.clone(),
+        auth_token: config.token.clone(),
+        name: config.name.clone(),
+        echo: config.echo,
+    }))
+    out.push_str("\r\n")
+}
+
+priv fn encode_sub(mut out: std.bytes.Bytes, subject: str, queue: str, sid: u64) {
+    out.push_str("SUB ")
+    out.push_str(subject)
+    if queue.len() > 0 {
+        out.push_byte(' ')
+        out.push_str(queue)
+    }
+    out.push_byte(' ')
+    out.push_u64(sid)
+    out.push_str("\r\n")
+}
+
+/// `max` 0 unsubscribes now; otherwise the server stops after `max` messages.
+priv fn encode_unsub(mut out: std.bytes.Bytes, sid: u64, max: u64) {
+    out.push_str("UNSUB ")
+    out.push_u64(sid)
+    if max > 0 {
+        out.push_byte(' ')
+        out.push_u64(max)
+    }
+    out.push_str("\r\n")
+}
+
+/// Writes `PUB`, or `HPUB` when there are headers. Fails before writing if it is over `max_payload`.
+priv fn encode_pub(
+    mut out: std.bytes.Bytes,
+    subject: str,
+    reply: str,
+    headers: Vec<Header>,
+    payload: [u8],
+    max_payload: u64,
+) fails { Error } {
+    let head_len: u64 = 0
+    if headers.len() > 0 {
+        head_len = HEADER_VERSION.len() + 4
+        for h in headers {
+            check_header(h)?
+            head_len += h.name.len() + h.value.len() + 4
+        }
+    }
+    let size = head_len + payload.len()
+    if size > max_payload { fail Error.PayloadTooLarge { size, max: max_payload } }
+    out.push_str(if head_len > 0 { "HPUB " } else { "PUB " })
+    out.push_str(subject)
+    out.push_byte(' ')
+    if reply.len() > 0 {
+        out.push_str(reply)
+        out.push_byte(' ')
+    }
+    if head_len > 0 {
+        out.push_u64(head_len)
+        out.push_byte(' ')
+    }
+    out.push_u64(size)
+    out.push_str("\r\n")
+    if head_len > 0 {
+        out.push_str(HEADER_VERSION)
+        out.push_str("\r\n")
+        for h in headers {
+            out.push_str(h.name)
+            out.push_str(": ")
+            out.push_str(h.value)
+            out.push_str("\r\n")
+        }
+        out.push_str("\r\n")
+    }
+    out.push_bytes(payload)
+    out.push_str("\r\n")
+}
+
+// Parsing
+
+priv fn text_of(bs: [u8]) -> str fails { Error } {
+    std.bytes.to_str(bs) catch { _ => fail Error.Protocol("invalid UTF-8") }
+}
+
+priv fn number_of(bs: [u8]) -> u64 fails { Error } {
+    let s = text_of(bs)?
+    std.num.parse_u64(s) catch { _ => fail Error.Protocol("invalid number in control line") }
+}
+
+/// Offsets of the blank-separated words in `line`.
+priv fn words(line: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == ' ' || line[i] == '\t' {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < line.len() && line[i] != ' ' && line[i] != '\t' { i += 1 }
+        out.push((start, i))
+    }
+    out
+}
+
+/// Parses a header block, returning the status code and headers.
+priv fn parse_headers(block: [u8]) -> (u64, Vec<Header>) fails { Error } {
+    let text = text_of(block)?
+    if !text.starts_with(HEADER_VERSION) || !text.ends_with("\r\n\r\n") {
+        fail Error.Protocol("malformed message headers")
+    }
+    let lines = text.split("\r\n")
+    let status: u64 = 0
+    let first = lines[0][HEADER_VERSION.len()..].trim()
+    if first.len() >= 3 { status = std.num.parse_u64(first[0..3]) ?? 0 }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        if lines[i].len() == 0 { continue }
+        let colon = lines[i].find(":") catch { _ => fail Error.Protocol("header has no colon") }
+        headers.push(Header { name: lines[i][0..colon].clone(), value: lines[i][colon + 1..].trim() })
+    }
+    (status, headers)
+}
+
+/// Parses `MSG subject sid [reply] size` and `HMSG subject sid [reply] head_size size`, whose
+/// body starts at `body`. `.None` means the body hasn't fully arrived.
+priv fn parse_message(buf: [u8], line: [u8], w: Vec<(u64, u64)>, body: u64, has_headers: bool) -> Option<(Frame, u64)> fails { Error } {
+    let sizes: u64 = if has_headers { 2 } else { 1 }
+    let n = w.len()
+    if n != 3 + sizes && n != 4 + sizes { fail Error.Protocol("malformed message line") }
+    let size = number_of(line[w[n - 1].0..w[n - 1].1])?
+    if size > MAX_MESSAGE { fail Error.Protocol("message is too large") }
+    let head: u64 = 0
+    if has_headers { head = number_of(line[w[n - 2].0..w[n - 2].1])? }
+    if head > size { fail Error.Protocol("headers are longer than the message") }
+    let end = body + size
+    if buf.len() < end + 2 { return .None }
+    if buf[end] != '\r' || buf[end + 1] != '\n' { fail Error.Protocol("message has no line ending") }
+    let status: u64 = 0
+    let headers: Vec<Header> = []
+    if has_headers {
+        let (code, parsed) = parse_headers(buf[body..body + head])?
+        status = code
+        headers = parsed
+    }
+    let msg = Msg {
+        subject: text_of(line[w[1].0..w[1].1])?,
+        reply: if n == 4 + sizes { text_of(line[w[3].0..w[3].1])? } else { "" },
+        headers: move headers,
+        status,
+        payload: buf[body + head..end].to_vec(),
+        sid: number_of(line[w[2].0..w[2].1])?,
+    }
+    .Some((.Message(move msg), end + 2))
+}
+
+/// Parses the frame starting at `from`. Returns it with the offset just past it, or `.None` if
+/// more bytes are needed.
+priv fn parse_frame(buf: [u8], from: u64) -> Option<(Frame, u64)> fails { Error } {
+    let nl = std.bytes.find_byte(buf, from, buf.len(), '\n')
+    if nl == buf.len() {
+        if buf.len() - from > MAX_LINE { fail Error.Protocol("control line is too long") }
+        return .None
+    }
+    if nl == from || buf[nl - 1] != '\r' { fail Error.Protocol("control line has no CRLF") }
+    let line: [u8] = buf[from..nl - 1]
+    let w = words(line)
+    if w.len() == 0 { fail Error.Protocol("empty control line") }
+    let (a, b) = w[0]
+    if std.bytes.eq_ignore_ascii_case(line, a, b, "MSG") { return parse_message(buf, line, w, nl + 1, false)? }
+    if std.bytes.eq_ignore_ascii_case(line, a, b, "HMSG") { return parse_message(buf, line, w, nl + 1, true)? }
+    let frame: Frame = if std.bytes.eq_ignore_ascii_case(line, a, b, "PING") {
+        .Ping
+    } else if std.bytes.eq_ignore_ascii_case(line, a, b, "PONG") {
+        .Pong
+    } else if std.bytes.eq_ignore_ascii_case(line, a, b, "+OK") {
+        .Ok
+    } else if std.bytes.eq_ignore_ascii_case(line, a, b, "-ERR") {
+        let text = text_of(line[b..])?.trim()
+        if text.len() >= 2 && text.starts_with("'") && text.ends_with("'") {
+            text = text[1..text.len() - 1].clone()
+        }
+        .Err(move text)
+    } else if std.bytes.eq_ignore_ascii_case(line, a, b, "INFO") {
+        let info: ServerInfo = std.json.decode_bytes<ServerInfo>(line[b..]) catch {
+            _ => fail Error.Protocol("malformed INFO")
+        }
+        .Info(move info)
+    } else {
+        fail Error.Protocol("unknown command from server")
+    }
+    .Some((move frame, nl + 1))
+}

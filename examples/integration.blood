@@ -1,0 +1,93 @@
+/// Checks the client against a real server:
+/// `blood run examples.integration.main -- nats://127.0.0.1:4222`.
+/// The request check needs a responder that answers `svc.echo` with `pong`.
+namespace examples.integration
+
+priv fn payload_of(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push((i % 251).to_u8()) }
+    out
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let url: str = if args.len() > 0 { args[0].clone() } else { "nats://127.0.0.1:4222" }
+    let a = nats.Client.connect_url(url)?
+    defer a.close()
+    let b = nats.Client.connect_url(url)?
+    defer b.close()
+    std.sys.Stdio.write_out("connected to nats-server ${a.server_info().version}\n")?
+
+    // Wildcards, across two connections
+    let sub = b.subscribe("it.*.x")?
+    let rest = b.subscribe("it.>")?
+    b.flush(2_000)?
+    a.publish("it.one.x", "1")?
+    a.publish("it.two.y", "2")?
+    a.flush(2_000)?
+    let .Some(m) = b.next(sub, 2_000)? else { assert false; return }
+    assert m.subject == "it.one.x" && m.text()? == "1"
+    let .Some(r1) = b.next(rest, 2_000)? else { assert false; return }
+    let .Some(r2) = b.next(rest, 2_000)? else { assert false; return }
+    assert r1.subject == "it.one.x" && r2.subject == "it.two.y"
+    assert b.next(sub, 50)? is .None
+    std.sys.Stdio.write_out("ok wildcards\n")?
+
+    // Headers
+    let hs = b.subscribe("hdr")?
+    b.flush(2_000)?
+    a.publish_with_headers("hdr", [nats.Header { name: "X-Id", value: "42" }], "body")?
+    let .Some(h) = b.next(hs, 2_000)? else { assert false; return }
+    assert h.header("x-id") == .Some("42") && h.text()? == "body"
+    std.sys.Stdio.write_out("ok headers\n")?
+
+    // The largest allowed payload, and one byte more
+    let big = b.subscribe("big")?
+    b.flush(2_000)?
+    let max = a.server_info().max_payload
+    let data = payload_of(max)
+    a.publish("big", data)?
+    let .Some(got) = b.next(big, 5_000)? else { assert false; return }
+    assert got.payload == data
+    data.push(0)
+    assert (try a.publish("big", data)) is .Err(.PayloadTooLarge { .. })
+    std.sys.Stdio.write_out("ok $max byte payload\n")?
+
+    // Many messages, in order
+    let many = b.subscribe("many")?
+    b.flush(2_000)?
+    for i in 0..20_000 { a.publish("many", "$i")? }
+    a.flush(5_000)?
+    for i in 0..20_000 {
+        let .Some(n) = b.next(many, 2_000)? else { assert false; return }
+        assert n.text()? == "$i"
+    }
+    assert b.dropped(many) == 0
+    std.sys.Stdio.write_out("ok 20000 messages in order\n")?
+
+    // A queue group shares messages instead of copying them
+    let q1 = a.queue_subscribe("work", "crew")?
+    let q2 = b.queue_subscribe("work", "crew")?
+    a.flush(2_000)?
+    b.flush(2_000)?
+    for _ in 0..100 { a.publish("work", "job")? }
+    a.flush(2_000)?
+    b.flush(2_000)?
+    let seen: u64 = 0
+    while a.next(q1, 100)? is .Some(_) { seen += 1 }
+    while b.next(q2, 100)? is .Some(_) { seen += 1 }
+    assert seen == 100
+    std.sys.Stdio.write_out("ok queue group\n")?
+
+    b.unsubscribe(rest)?
+    b.flush(2_000)?
+    a.publish("it.gone", "x")?
+    a.flush(2_000)?
+    assert (try b.next(rest, 50)) is .Err(.UnknownSubscription)
+    std.sys.Stdio.write_out("ok unsubscribe\n")?
+
+    assert (try a.request("nobody.home", "hi", 2_000)) is .Err(.NoResponders)
+    assert a.request("svc.echo", "ping", 3_000)?.text()?.trim() == "pong"
+    assert !a.is_closed() && !b.is_closed()
+    std.sys.Stdio.write_out("ok request/reply\nall checks passed\n")?
+}

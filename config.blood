@@ -1,0 +1,102 @@
+/// Connection settings and `nats://` URLs.
+namespace nats
+
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 4222,
+    pub user: str = "",
+    pub password: str = "",
+    pub token: str = "",
+    /// Connection name shown by server monitoring.
+    pub name: str = "",
+    /// Whether the server sends this client its own matching messages.
+    pub echo: bool = true,
+    pub connect_timeout_ms: u64 = 5_000,
+    pub write_timeout_ms: u64 = 10_000,
+    /// Unread messages kept per subscription; newer ones are dropped once it is full.
+    pub max_pending_msgs: u64 = 65_536,
+    /// Unread bytes kept per subscription; newer messages are dropped once it is full.
+    pub max_pending_bytes: u64 = 67_108_864,
+}
+
+/// Hides the password and token.
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        s.push("Config { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        s.push_u64(x.port.to_u64())
+        s.push(", user: \"")
+        s.push(x.user)
+        s.push("\", password: <redacted>, token: <redacted>, name: \"")
+        s.push(x.name)
+        s.push("\" }")
+    }
+}
+
+priv fn url_decode(s: str) -> str fails { Error } {
+    let out: str = ""
+    try { std.enc.push_percent_decode(mut out, s)? } catch {
+        _ => fail Error.Config("invalid percent escape in URL credentials")
+    }
+    out
+}
+
+priv fn parse_port(s: str) -> u16 fails { Error } {
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 65_535 { fail Error.Config("invalid port in URL") }
+    n.to_u16()
+}
+
+priv fn has_blank_or_control(bs: [u8]) -> bool {
+    for i in 0..bs.len() {
+        if bs[i] <= ' ' || bs[i] == 127 { return true }
+    }
+    false
+}
+
+/// Parses `nats://[user:password@ | token@]host[:port]`. IPv6 hosts need brackets.
+/// Credentials may be percent-encoded.
+pub fn Config.from_url(url: str) -> Config fails { Error } {
+    if url.starts_with("tls://") { fail Error.Unsupported("TLS is not supported") }
+    if !url.starts_with("nats://") { fail Error.Config("URL must start with nats://") }
+    if has_blank_or_control(url) { fail Error.Config("URL contains whitespace or control characters") }
+    let rest: str = url[7..].clone()
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.contains("/") || rest.contains("?") || rest.contains("#") {
+        fail Error.Config("URL must not have a path, query or fragment")
+    }
+    let config = Config {}
+    let at = rest.find("@") ?? std.u64.MAX
+    if at != std.u64.MAX {
+        let creds: str = rest[0..at].clone()
+        rest = rest[at + 1..].clone()
+        if rest.contains("@") { fail Error.Config("percent-encode @ in URL credentials") }
+        let colon = creds.find(":") ?? std.u64.MAX
+        if colon == std.u64.MAX {
+            config.token = url_decode(creds)?
+        } else {
+            config.user = url_decode(creds[0..colon])?
+            config.password = url_decode(creds[colon + 1..])?
+        }
+    }
+    if rest.starts_with("[") {
+        let end = rest.find("]") catch { _ => fail Error.Config("unclosed [ in URL host") }
+        config.host = rest[1..end].clone()
+        let tail: str = rest[end + 1..].clone()
+        if tail.len() > 0 {
+            if !tail.starts_with(":") { fail Error.Config("unexpected text after ] in URL host") }
+            config.port = parse_port(tail[1..])?
+        }
+    } else {
+        let colon = rest.find(":") ?? std.u64.MAX
+        if colon == std.u64.MAX {
+            config.host = rest.clone()
+        } else {
+            config.host = rest[0..colon].clone()
+            config.port = parse_port(rest[colon + 1..])?
+        }
+    }
+    if config.host.len() == 0 { fail Error.Config("URL has no host") }
+    config
+}

@@ -1,0 +1,110 @@
+/// Deadline-bound I/O on a non-blocking TCP socket.
+namespace nats
+
+priv const READ_CHUNK: u64 = 65_536
+/// Longest single wait, so a cancelled task notices promptly.
+priv const POLL_SLICE_NS: u64 = 100_000_000
+
+/// A deadline `ms` from now; `std.u64.MAX` never expires.
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == std.u64.MAX { return ms }
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000))
+}
+
+priv fn expired(deadline: u64) -> bool needs { std.sys.Clock } {
+    deadline != std.u64.MAX && std.sys.Clock.now() >= deadline
+}
+
+priv fn io_error(err: std.sys.IoError) -> Error { Error.Io(std.text.show(err)) }
+
+priv fn dial_ip(ip: std.sys.IpAddr, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let timeout: Option<std.os.Timespec> = .None
+    if deadline != std.u64.MAX {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Error.Timeout("connect timed out") }
+        let left = deadline - now
+        timeout = .Some(std.os.Timespec {
+            sec: (left / 1_000_000_000).to_i64(),
+            nsec: (left % 1_000_000_000).to_i64(),
+        })
+    }
+    std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout) catch {
+        err => if expired(deadline) { fail Error.Timeout("connect timed out") } else { fail io_error(err) }
+    }
+}
+
+priv fn parse_ip(s: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Tries each address of `host` in turn.
+priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    if parse_ip(host) is .Some(ip) { return dial_ip(ip, port, deadline)? }
+    let addrs = std.sys.Dns.resolve(host) catch { err => fail Error.Io(std.text.show(err)) }
+    let last: Error = Error.Io("host has no usable address")
+    for i in 0..addrs.len() {
+        let .Some(ip) = parse_ip(addrs[i]) else { continue }
+        let dialed: Option<std.os.Fd> = try { .Some(dial_ip(ip, port, deadline)?) } catch {
+            err => {
+                last = err
+                .None
+            }
+        }
+        match move dialed {
+            .Some(fd) => return fd,
+            .None => (),
+        }
+    }
+    fail last
+}
+
+/// Waits until the socket is ready for `want`, or fails with `Timeout`.
+priv fn wait_ready(fd: std.os.Fd, want: std.sys.InterestFlag, deadline: u64, what: str) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let poll = std.sys.Poll.open() catch { err => fail io_error(err) }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    try { std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(want))? } catch {
+        err => fail io_error(err)
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        if std.tasks.scope_cancelled() { fail Error.Io("task was cancelled") }
+        let slice = POLL_SLICE_NS
+        if deadline != std.u64.MAX {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail Error.Timeout(what.clone()) }
+            slice = std.num.min<u64>(slice, deadline - now)
+        }
+        events.clear()
+        let ready: u64 = std.sys.Poll.wait(mut poll, mut events, .Some(slice)) catch {
+            err => if err.is_interrupted() { 0 } else { fail io_error(err) }
+        }
+        if ready > 0 { return }
+    }
+}
+
+/// Reads at least one byte. Data that has already arrived is read even if the deadline has passed.
+priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut into, READ_CHUNK)?) } catch {
+            err => if err.kind is .WouldBlock || err.is_interrupted() { .None } else { fail io_error(err) }
+        }
+        if got is .Some(n) {
+            if n == 0 { fail Error.Io("server closed the connection") }
+            return
+        }
+        wait_ready(fd, .Readable, deadline, "read timed out")?
+    }
+}
+
+priv fn write_all(fd: std.os.Fd, data: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        let sent: Option<u64> = try { .Some(std.sys.Net.send_from(fd, data, at)?) } catch {
+            err => if err.kind is .WouldBlock || err.is_interrupted() { .None } else { fail io_error(err) }
+        }
+        match sent {
+            .Some(n) => at += n,
+            .None => wait_ready(fd, .Writable, deadline, "write timed out")?,
+        }
+    }
+}

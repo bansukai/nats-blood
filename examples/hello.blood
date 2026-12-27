@@ -1,0 +1,29 @@
+/// Publishes a message to itself: `blood run examples.hello.main -- nats://127.0.0.1:4222`.
+namespace examples.hello
+
+priv fn greet(url: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { nats.Error } {
+    let client = nats.Client.connect_url(url)?
+    defer client.close()
+
+    let sub = client.subscribe("greet.*")?
+    client.publish("greet.world", "hello from Blood")?
+    let .Some(msg) = client.next(sub, 1_000)? else { return "no message arrived" }
+    let text = msg.text() ?? "(not text)"
+    "${msg.subject}: $text"
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let url: str = if args.len() > 0 { args[0].clone() } else { "nats://127.0.0.1:4222" }
+    let greeted: Result<str, nats.Error> = try greet(url)
+    match greeted {
+        .Ok(line) => {
+            std.sys.Stdio.write_out("$line\n")?
+            0
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("nats: $err")
+            1
+        }
+    }
+}

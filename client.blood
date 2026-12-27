@@ -1,0 +1,363 @@
+/// A synchronous NATS connection. There is no background task: server PINGs are answered and
+/// messages are received only while a call that reads (`next`, `flush`, `request`) is running.
+namespace nats
+
+/// Pass as a timeout to wait without limit.
+pub const FOREVER: u64 = std.u64.MAX
+
+priv const COMPACT_AT: u64 = 65_536
+
+/// Identifies a subscription on the client that created it.
+@derive(Copy, Eq, Show)
+pub struct Subscription {
+    priv sid: u64,
+}
+
+priv struct Inbox {
+    sid: u64,
+    queue: std.VecDeque<Msg>,
+    bytes: u64,
+    dropped: u64,
+}
+
+/// One connection to a NATS server. Close it with [[Client.close]].
+pub linear struct Client {
+    priv fd: std.os.Fd,
+    priv info: ServerInfo,
+    priv tx: std.bytes.Bytes,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv inboxes: Vec<Inbox>,
+    priv last_sid: u64,
+    priv pings: u64,
+    priv pongs: u64,
+    priv write_timeout_ms: u64,
+    priv max_pending_msgs: u64,
+    priv max_pending_bytes: u64,
+    priv closed: bool,
+}
+
+// Connecting
+
+/// Connects to a `nats://` URL; see [[Config.from_url]].
+pub fn Client.connect_url(url: str) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    Client.connect(Config.from_url(url)?)?
+}
+
+/// Connects, authenticates and waits for the server to accept the connection.
+pub fn Client.connect(config: Config) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = deadline_after(config.connect_timeout_ms)
+    let fd = dial(config.host, config.port, deadline)?
+    start(move fd, config, deadline)?
+}
+
+/// Runs the NATS handshake on a connected socket, closing it on failure.
+priv fn start(move fd: std.os.Fd, config: Config, deadline: u64) -> Client needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let c = Client {
+        fd: move fd,
+        info: ServerInfo {},
+        tx: std.bytes.Bytes.new(),
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0,
+        inboxes: [],
+        last_sid: 0,
+        pings: 0,
+        pongs: 0,
+        write_timeout_ms: config.write_timeout_ms,
+        max_pending_msgs: config.max_pending_msgs,
+        max_pending_bytes: config.max_pending_bytes,
+        closed: false,
+    }
+    let failed: Option<Error> = try {
+        handshake(mut c, config, deadline)?
+        .None
+    } catch { err => .Some(err) }
+    if failed is .Some(err) {
+        c.close()
+        fail err
+    }
+    c
+}
+
+priv fn handshake(mut c: Client, config: Config, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    try { std.sys.Net.set_nonblocking(c.fd, true)? } catch { err => fail io_error(err) }
+    let polled = false
+    let first = next_frame(mut c, deadline, mut polled)?
+    match move first {
+        .Info(info) => c.info = info,
+        _ => fail Error.Protocol("server did not start with INFO"),
+    }
+    if c.info.tls_required { fail Error.Unsupported("server requires TLS") }
+    encode_connect(mut c.tx, config)
+    c.tx.push_str("PING\r\n")
+    c.pings += 1
+    // Don't leave credentials behind in the buffer.
+    defer c.tx.zeroize()
+    write_all(c.fd, c.tx, deadline)?
+    while c.pongs < c.pings {
+        pump(mut c, deadline, mut polled) catch {
+            err => match err {
+                .Server(text) => fail Error.Auth(text.clone()),
+                _ => fail err,
+            }
+        }
+    }
+}
+
+/// Closes the connection. Published messages have already been handed to the operating system;
+/// call [[Client.flush]] first to know that the server has them.
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// True after a failure that ended the connection. Every later call fails with `Closed`.
+pub fn Client.is_closed(c: Client) -> bool { c.closed }
+
+pub fn Client.server_info(c: Client) -> ServerInfo { c.info.clone() }
+
+// Reading and writing
+
+priv fn ensure_open(c: Client) fails { Error } {
+    if c.closed { fail Error.Closed }
+}
+
+/// Sends `tx`. Any failure is final, because part of a command may have been sent.
+priv fn send(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = deadline_after(c.write_timeout_ms)
+    defer c.tx.clear()
+    write_all(c.fd, c.tx, deadline) catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+}
+
+/// Returns the next frame, reading more if needed. A timeout keeps any partial frame for the next
+/// call; other failures close the connection. `polled` makes sure that an expired deadline still
+/// allows one look at the socket, but not endless reading while data keeps arriving.
+priv fn next_frame(mut c: Client, deadline: u64, mut polled: bool) -> Frame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        let parsed = parse_frame(c.rx, c.rx_pos) catch {
+            err => {
+                c.closed = true
+                fail err
+            }
+        }
+        if parsed is .Some((frame, end)) {
+            c.rx_pos = end
+            return frame
+        }
+        if c.rx_pos == c.rx.len() {
+            c.rx.clear()
+            c.rx_pos = 0
+        } else if c.rx_pos >= COMPACT_AT {
+            c.rx.consume(c.rx_pos)
+            c.rx_pos = 0
+        }
+        if polled && expired(deadline) { fail Error.Timeout("read timed out") }
+        polled = true
+        read_some(c.fd, mut c.rx, deadline) catch {
+            err => {
+                if !(err is .Timeout(_)) { c.closed = true }
+                fail err
+            }
+        }
+    }
+}
+
+/// Handles one frame from the server.
+priv fn pump(mut c: Client, deadline: u64, mut polled: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let frame = next_frame(mut c, deadline, mut polled)?
+    match move frame {
+        .Message(msg) => deliver(mut c, move msg),
+        .Ping => {
+            c.tx.push_str("PONG\r\n")
+            send(mut c)?
+        }
+        .Pong => c.pongs += 1,
+        .Info(info) => c.info = info,
+        .Ok => (),
+        .Err(text) => {
+            // The server keeps the connection open only for these.
+            if !text.starts_with("Permissions Violation") && !text.starts_with("Invalid Subject") {
+                c.closed = true
+            }
+            fail Error.Server(move text)
+        }
+    }
+}
+
+priv fn inbox_index(c: Client, sid: u64) -> Option<u64> {
+    for i in 0..c.inboxes.len() {
+        if c.inboxes[i].sid == sid { return .Some(i) }
+    }
+    .None
+}
+
+/// Queues a message for its subscription, or drops it if that subscription is full or gone.
+priv fn deliver(mut c: Client, move msg: Msg) {
+    let .Some(i) = inbox_index(c, msg.sid) else { return }
+    let size = msg.payload.len()
+    if c.inboxes[i].queue.len() >= c.max_pending_msgs || c.inboxes[i].bytes + size > c.max_pending_bytes {
+        c.inboxes[i].dropped += 1
+        return
+    }
+    c.inboxes[i].bytes += size
+    c.inboxes[i].queue.push_back(move msg)
+}
+
+// Publishing
+
+/// Publishes `payload`. Returns once it is handed to the operating system.
+pub fn Client.publish(mut c: Client, subject: str, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    publish_to(mut c, subject, "", [], payload)?
+}
+
+/// Publishes with headers.
+pub fn Client.publish_with_headers(mut c: Client, subject: str, headers: Vec<Header>, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    publish_to(mut c, subject, "", headers, payload)?
+}
+
+/// Answers a message received with a reply subject.
+pub fn Client.respond(mut c: Client, msg: Msg, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if msg.reply.len() == 0 { fail Error.Invalid("message has no reply subject") }
+    publish_to(mut c, msg.reply, "", [], payload)?
+}
+
+priv fn publish_to(mut c: Client, subject: str, reply: str, headers: Vec<Header>, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    ensure_open(c)?
+    check_subject(subject, false)?
+    if headers.len() > 0 && !c.info.headers { fail Error.Unsupported("server does not support headers") }
+    encode_pub(mut c.tx, subject, reply, headers, payload, c.info.max_payload)?
+    send(mut c)?
+}
+
+/// Waits until the server has processed everything sent so far.
+pub fn Client.flush(mut c: Client, timeout_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    ensure_open(c)?
+    let deadline = deadline_after(timeout_ms)
+    c.tx.push_str("PING\r\n")
+    send(mut c)?
+    c.pings += 1
+    let mine = c.pings
+    let polled = false
+    while c.pongs < mine { pump(mut c, deadline, mut polled)? }
+}
+
+// Subscribing
+
+/// Subscribes to `subject`, which may use the wildcards `*` and `>`.
+pub fn Client.subscribe(mut c: Client, subject: str) -> Subscription needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    ensure_open(c)?
+    check_subject(subject, true)?
+    let sid = add_inbox(mut c)
+    encode_sub(mut c.tx, subject, "", sid)
+    send(mut c)?
+    Subscription { sid }
+}
+
+/// Subscribes as part of a queue group: each message goes to one member of the group.
+pub fn Client.queue_subscribe(mut c: Client, subject: str, queue: str) -> Subscription needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    ensure_open(c)?
+    check_subject(subject, true)?
+    check_queue(queue)?
+    let sid = add_inbox(mut c)
+    encode_sub(mut c.tx, subject, queue, sid)
+    send(mut c)?
+    Subscription { sid }
+}
+
+priv fn add_inbox(mut c: Client) -> u64 {
+    c.last_sid += 1
+    c.inboxes.push(Inbox { sid: c.last_sid, queue: std.VecDeque.new<Msg>(), bytes: 0, dropped: 0 })
+    c.last_sid
+}
+
+priv fn remove_inbox(mut c: Client, sid: u64) {
+    c.inboxes.retain { b => b.sid != sid }
+}
+
+/// Returns the next message for `sub`, or `.None` if none arrives in time. A timeout of 0 checks
+/// without waiting; [[FOREVER]] waits without limit. Messages for other subscriptions are queued.
+pub fn Client.next(mut c: Client, sub: Subscription, timeout_ms: u64) -> Option<Msg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline = deadline_after(timeout_ms)
+    let polled = false
+    loop {
+        let .Some(i) = inbox_index(c, sub.sid) else { fail Error.UnknownSubscription }
+        let queued = c.inboxes[i].queue.pop_front()
+        if queued is .Some(msg) {
+            c.inboxes[i].bytes -= msg.payload.len()
+            return .Some(msg)
+        }
+        ensure_open(c)?
+        let timed_out = try {
+            pump(mut c, deadline, mut polled)?
+            false
+        } catch {
+            err => if err is .Timeout(_) && !c.closed { true } else { fail err }
+        }
+        if timed_out { return .None }
+    }
+}
+
+/// Messages dropped because `sub` was not read fast enough.
+pub fn Client.dropped(c: Client, sub: Subscription) -> u64 {
+    if inbox_index(c, sub.sid) is .Some(i) { c.inboxes[i].dropped } else { 0 }
+}
+
+/// Ends a subscription and discards its unread messages.
+pub fn Client.unsubscribe(mut c: Client, sub: Subscription) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    ensure_open(c)?
+    if inbox_index(c, sub.sid) is .None { fail Error.UnknownSubscription }
+    remove_inbox(mut c, sub.sid)
+    encode_unsub(mut c.tx, sub.sid, 0)
+    send(mut c)?
+}
+
+// Request/reply
+
+priv fn new_inbox_subject() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(16) catch { _ => fail Error.Io("no random bytes available") }
+    let s: str = "_INBOX."
+    std.enc.push_hex(mut s, raw, raw.len())
+    s
+}
+
+/// Sends a request and waits for the first reply. Fails with `NoResponders` if nobody is
+/// listening, or `Timeout` if nobody answers in time.
+pub fn Client.request(mut c: Client, subject: str, payload: [u8], timeout_ms: u64) -> Msg needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    ensure_open(c)?
+    check_subject(subject, false)?
+    let reply = new_inbox_subject()?
+    let publish = std.bytes.Bytes.new()
+    encode_pub(mut publish, subject, reply, [], payload, c.info.max_payload)?
+    let sub = Subscription { sid: add_inbox(mut c) }
+    encode_sub(mut c.tx, reply, "", sub.sid)
+    encode_unsub(mut c.tx, sub.sid, 1)
+    c.tx.push_bytes(publish)
+    let got: Result<Option<Msg>, Error> = try {
+        send(mut c)?
+        .Ok(c.next(sub, timeout_ms)?)
+    } catch { err => .Err(err) }
+    remove_inbox(mut c, sub.sid)
+    match move got {
+        .Ok(.Some(msg)) => {
+            if msg.status == 503 && msg.payload.len() == 0 { fail Error.NoResponders }
+            msg
+        }
+        .Ok(.None) => {
+            encode_unsub(mut c.tx, sub.sid, 0)
+            send(mut c)?
+            fail Error.Timeout("no reply in time")
+        }
+        .Err(err) => {
+            if !c.closed {
+                encode_unsub(mut c.tx, sub.sid, 0)
+                send(mut c)?
+            }
+            fail err
+        }
+    }
+}

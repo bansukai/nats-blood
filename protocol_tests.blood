@@ -1,0 +1,130 @@
+namespace nats
+
+priv fn frame_error(s: str) -> bool {
+    try {
+        let _ = parse_frame(s, 0)?
+        false
+    } catch { err => err is .Protocol(_) }
+}
+
+priv fn subject_ok(s: str, wildcards: bool) -> bool {
+    try {
+        check_subject(s, wildcards)?
+        true
+    } catch { err => !(err is .Invalid(_)) }
+}
+
+priv fn publish_text(subject: str, reply: str, headers: Vec<Header>, payload: str, max: u64) -> str fails { Error, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    encode_pub(mut out, subject, reply, headers, payload, max)?
+    out.to_str()?
+}
+
+test "oversized publish writes nothing" {
+    let out = std.bytes.Bytes.new()
+    assert (try encode_pub(mut out, "s", "", [], "hello", 4)) == .Err(.PayloadTooLarge { size: 5, max: 4 })
+    assert out.len() == 0
+}
+
+test "subjects" {
+    for s in ["a", "a.b", "a*b", "$$SYS.x"] { assert subject_ok(s, false) }
+    for s in ["", ".a", "a.", "a..b", "a b", "a\r\nPUB", "a\tb"] { assert !subject_ok(s, true) }
+    for s in ["*", ">", "a.*.b", "a.>"] {
+        assert subject_ok(s, true)
+        assert !subject_ok(s, false)
+    }
+    assert !subject_ok("a.>.b", true)
+}
+
+test "publish encoding" {
+    assert publish_text("s", "", [], "hi", 10)? == "PUB s 2\r\nhi\r\n"
+    assert publish_text("s", "r", [], "", 10)? == "PUB s r 0\r\n\r\n"
+    assert publish_text("s", "r", [Header { name: "A", value: "b" }], "hi", 100)? ==
+        "HPUB s r 18 20\r\nNATS/1.0\r\nA: b\r\n\r\nhi\r\n"
+}
+
+test "headers cannot inject lines" {
+    for h in [
+        Header { name: "", value: "x" },
+        Header { name: "a:b", value: "x" },
+        Header { name: "a b", value: "x" },
+        Header { name: "a", value: "x\r\nB: y" },
+        Header { name: "a", value: "x\ny" },
+    ] {
+        let refused = try { check_header(h)?; false } catch { err => err is .Invalid(_) }
+        assert refused
+    }
+}
+
+test "connect escapes credentials and omits empty ones" {
+    let out = std.bytes.Bytes.new()
+    encode_connect(mut out, Config { user: "a\"b", password: "p" })
+    let s = out.to_str()?
+    assert s.starts_with("CONNECT {") && s.ends_with("}\r\n")
+    assert s.contains("\"user\":\"a\\\"b\"") && s.contains("\"pass\":\"p\"")
+    assert !s.contains("auth_token")
+}
+
+test "control frames" {
+    assert parse_frame("PING\r\n", 0)? == .Some((.Ping, 6))
+    assert parse_frame("xxpong\r\n", 2)? == .Some((.Pong, 8))
+    assert parse_frame("+OK\r\n", 0)? == .Some((.Ok, 5))
+    assert parse_frame("-ERR 'Stale Connection'\r\n", 0)? == .Some((.Err("Stale Connection"), 25))
+    let .Some((.Info(info), _)) = parse_frame("INFO {\"version\":\"2.11\",\"max_payload\":9,\"x\":[1]}\r\n", 0)? else { assert false; return }
+    assert info.version == "2.11" && info.max_payload == 9
+}
+
+test "messages" {
+    let .Some((.Message(m), end)) = parse_frame("MSG a.b 7 in.box 5\r\nhe\r\no\r\n", 0)? else { assert false; return }
+    assert end == 27
+    assert m.subject == "a.b" && m.sid == 7 && m.reply == "in.box" && m.text()? == "he\r\no"
+    let .Some((.Message(e), _)) = parse_frame("MSG a 1 0\r\n\r\n", 0)? else { assert false; return }
+    assert e.reply == "" && e.payload.len() == 0
+}
+
+test "messages with headers and status" {
+    let .Some((.Message(m), _)) = parse_frame("HMSG a 1 23 25\r\nNATS/1.0\r\nKey: v:1 \r\n\r\nhi\r\n", 0)? else { assert false; return }
+    assert m.header("KEY") == .Some("v:1") && m.header("no") is .None && m.text()? == "hi"
+    let .Some((.Message(s), _)) = parse_frame("HMSG a 1 16 16\r\nNATS/1.0 503\r\n\r\n\r\n", 0)? else { assert false; return }
+    assert s.status == 503
+}
+
+test "every split of a frame asks for more" {
+    let whole = "HMSG a 1 r 19 21\r\nNATS/1.0\r\nK: vv\r\n\r\nhi\r\n"
+    let bs: [u8] = whole
+    for i in 0..bs.len() { assert parse_frame(bs[0..i], 0)? is .None }
+    assert parse_frame(bs, 0)? is .Some(_)
+}
+
+test "malformed frames are refused" {
+    for s in [
+        "NOPE\r\n", "\r\n", "PING\n", "INFO nope\r\n",
+        "MSG a 1\r\n", "MSG a 1 x\r\n", "MSG a 1 -1\r\n", "MSG a 1 99999999999999999999999\r\n",
+        "MSG a 1 18446744073709551615\r\n", "MSG a 1 2\r\nhixx",
+        "HMSG a 1 9 2\r\nhi\r\n", "HMSG a 1 2 2\r\nhi\r\n",
+    ] { assert frame_error(s) }
+}
+
+test "arbitrary bytes never trap the parser" (seed: u64, mut t: std.Tape) {
+    let alphabet: [u8] = "MSGHPINGO+-ER 0123459\r\n\r\n{}:'./"
+    let buf: Vec<u8> = []
+    for _ in 0..t.pick(80) { buf.push(alphabet[t.pick(alphabet.len())]) }
+    let ok = try {
+        if parse_frame(buf, 0)? is .Some((_, end)) { end <= buf.len() } else { true }
+    } catch { err => err is .Protocol(_) }
+    assert ok
+}
+
+test "URLs" {
+    let c = Config.from_url("nats://us%40er:p%3Aw@example.com:4333/")?
+    assert c.host == "example.com" && c.port == 4333 && c.user == "us@er" && c.password == "p:w"
+    assert Config.from_url("nats://tok@h")?.token == "tok"
+    let v6 = Config.from_url("nats://[::1]:5")?
+    assert v6.host == "::1" && v6.port == 5
+    assert Config.from_url("nats://h")?.port == 4222
+    for s in ["", "h:1", "http://h", "tls://h", "nats://", "nats://h:0", "nats://h:70000", "nats://h/x", "nats://[::1", "nats://a b"] {
+        assert (try Config.from_url(s)) is .Err(_)
+    }
+    let shown = std.text.show(c)
+    assert !shown.contains("p:w") && shown.contains("us@er")
+}
