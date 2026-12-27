@@ -8,6 +8,9 @@ priv const NO_TAKEOVER: str = "permessage-deflate; server_no_context_takeover; c
 priv const MAX_UPGRADE_ANSWER: u64 = 16_384
 /// Default of `WebConfig.max_compressed`.
 priv const MAX_COMPRESSED: u64 = 134_217_728
+/// PINGs get no answer while this much waits to be sent, or a server that sends them without reading
+/// the answers could make us use any amount of memory.
+priv const MAX_UNSENT: u64 = 65_536
 /// Smaller pieces are not worth compressing.
 priv const MIN_SQUEEZE: u64 = 64
 
@@ -202,7 +205,7 @@ priv fn take_control(mut w: Web, b0: u8, payload: Vec<u8>) fails { Error } {
     let kind = b0 & 0x0f
     if b0 & 0xf0 != 0x80 { fail .Protocol("invalid WebSocket control frame") }
     if kind == PING {
-        if !w.close_sent { push_frame(mut w, PONG, false, payload) }
+        if !w.close_sent && w.raw_out.len() < MAX_UNSENT { push_frame(mut w, PONG, false, payload) }
     } else if kind == CLOSE {
         w.close_received = true
         push_close(mut w, 1000)

@@ -120,6 +120,7 @@ priv fn handshake(mut w: Wire, config: Config, server: Server, deadline: u64) ->
             .Err(text) => fail server_error(text),
             .Ping | .Ok | .Message(_) => (),
         }
+        if expired(deadline) { fail .Timeout("login timed out") }
     }
 }
 
@@ -137,6 +138,10 @@ priv fn read_frame(mut w: Wire, mut h: Hello, deadline: u64) -> Frame needs { st
             h.rx_pos = end
             return frame
         }
+        // Nothing long is expected yet, and what was handled must not pile up.
+        h.rx.consume(h.rx_pos)
+        h.rx_pos = 0
+        if h.rx.len() > MAX_LINE { fail .Protocol("server sent too much before the login was done") }
         read_some(mut w, mut h.rx, deadline)?
     }
 }

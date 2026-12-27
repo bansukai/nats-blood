@@ -200,10 +200,12 @@ priv fn wire_hang_up(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } 
 
 // With a deadline, for logging in
 
-/// Reads at least one byte. Data that has already arrived is read even if the deadline has passed.
+/// Reads at least one byte. Gives up at the deadline even if data keeps coming, as a server could
+/// otherwise keep us here for ever.
 priv fn read_some(mut w: Wire, mut into: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let before = into.len()
     loop {
+        if expired(deadline) { fail .Timeout("read timed out") }
         if wire_recv(mut w, mut into)? is .Some(n) {
             if into.len() > before { return }
             if n == 0 { fail Error.Io("server closed the connection") }

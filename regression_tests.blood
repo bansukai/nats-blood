@@ -922,3 +922,109 @@ test "a compressed WebSocket message is kept only once" {
     }
     assert into.to_str()? == "a message to be compressed" && w.parts.cap() == 0
 }
+
+/// Sends `head` to the first client and then `piece` over and over, until the client hangs up or
+/// three seconds have passed.
+priv fn flood(listener: std.os.Fd, head: str, piece: Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, head)?
+    let end = deadline_after(std.time.seconds(3))
+    while !expired(end) { std.sys.Net.send(fd, piece)? }
+}
+
+/// `piece` many times.
+priv fn many(piece: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    while out.len() < 60_000 { out.push_bytes(piece) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// How logging in with a limit of 300 ms ends if the server floods us, and after how long.
+priv fn login_flooded(head: str, piece: Vec<u8>) -> (Result<(), Error>, u64)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { flood(listener, head, piece) ?? () }
+        let start = std.sys.Clock.now()
+        let got: Result<(), Error> = try connect(Config { servers: [Server { port }], connect_timeout: std.time.millis(300) }) { _c => () }
+        let took = std.sys.Clock.now() - start
+        server.join_ok()
+        (got, took)
+    }
+}
+
+test "a server that never stops sending can't stretch the login" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        for line in ["+OK\r\n", "PING\r\n", "INFO {}\r\n", "MSG a 1 3\r\nabc\r\n"] {
+            let (got, took) = login_flooded("INFO {}\r\n", many(std.bytes.of_str(line)))?
+            let _ = dbg("$line: $got after $took ns")
+            assert got is .Err(.Timeout(_)) && took < 1_500_000_000
+        }
+    }
+}
+
+test "a huge message during the login is refused early" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let (got, _) = login_flooded("INFO {}\r\nMSG a 1 60000000\r\n", many(std.bytes.of_str("a")))?
+        assert got == .Err(.Protocol("server sent too much before the login was done"))
+    }
+}
+
+test "what a server sends during the login does not pile up" {
+    provide { SimNet } {
+        let (near, far) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move far)
+        let w = new_wire(move near)
+        defer close_wire(move w)
+        let h = Hello { info: ServerInfo {}, rx: std.bytes.Bytes.new(), rx_pos: 0 }
+        let most: u64 = 0
+        for _ in 0..200 {
+            for _ in 0..100 { std.sys.Net.send(far, "PING\r\n")? }
+            for _ in 0..100 { assert read_frame(mut w, mut h, deadline_after(std.time.seconds(5)))? == .Ping }
+            most = std.num.max<u64>(most, h.rx.len())
+        }
+        assert most <= 600
+    }
+}
+
+test "empty WebSocket frames can't stretch the login" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let piece = many([0x82, 0])
+        let (got, took) = scope {
+            let server = fork { flood(listener, "", piece) ?? () }
+            let start = std.sys.Clock.now()
+            let got: Result<(), Error> = try {
+                let w = new_wire(dial("127.0.0.1", port, deadline_after(std.time.seconds(1)))?)
+                defer close_wire(move w)
+                w.web = .Some(new_web([7; 32], false))
+                let into = std.bytes.Bytes.new()
+                read_some(mut w, mut into, deadline_after(std.time.millis(300)))?
+            }
+            let took = std.sys.Clock.now() - start
+            server.join_ok()
+            (got, took)
+        }
+        assert got is .Err(.Timeout(_)) && took < 1_500_000_000
+    }
+}
+
+test "unread answers to WebSocket PINGs don't pile up" {
+    let w = new_web([7; 32], false)
+    let into = std.bytes.Bytes.new()
+    for _ in 0..20_000 {
+        w.raw_in.push_bytes([0x89, 2, 'h', 'i'])
+        open_frames(mut w, mut into)?
+    }
+    assert w.raw_out.len() >= MAX_UNSENT && w.raw_out.len() < MAX_UNSENT + 200
+    // Once they are sent, the next one gets an answer again.
+    w.raw_out.clear()
+    w.raw_in.push_bytes([0x89, 2, 'h', 'i'])
+    open_frames(mut w, mut into)?
+    assert w.raw_out.len() == 8
+}
