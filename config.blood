@@ -1,9 +1,17 @@
 /// Connection settings and `nats://` URLs.
 namespace nats
 
-pub struct Config {
+/// One address to connect to. Credentials here replace the ones in [[Config]].
+pub struct Server {
     pub host: str = "127.0.0.1",
     pub port: u16 = 4222,
+    pub user: str = "",
+    pub password: str = "",
+    pub token: str = "",
+}
+
+pub struct Config {
+    pub servers: Vec<Server> = [Server {}],
     pub user: str = "",
     pub password: str = "",
     pub token: str = "",
@@ -11,7 +19,7 @@ pub struct Config {
     pub name: str = "",
     /// Whether the server sends this client its own matching messages.
     pub echo: bool = true,
-    /// Limit for connecting and logging in.
+    /// Limit for connecting to and logging in to one server.
     pub connect_timeout: std.time.Duration = std.time.seconds(5),
     /// How often to check that the server is still there.
     pub ping_interval: std.time.Duration = std.time.seconds(120),
@@ -19,21 +27,48 @@ pub struct Config {
     pub max_pings_out: u64 = 2,
     /// How long to keep sending queued data after the [[connect]] block ends.
     pub close_timeout: std.time.Duration = std.time.seconds(5),
+    /// Whether to connect again after losing the connection.
+    pub reconnect: bool = true,
+    /// Failed attempts in a row before giving up on a server; `.None` never gives up.
+    pub max_reconnects: Option<u64> = .Some(60),
+    /// Pause after trying every server, plus a random part of `reconnect_jitter`.
+    pub reconnect_wait: std.time.Duration = std.time.seconds(2),
+    pub reconnect_jitter: std.time.Duration = std.time.millis(100),
+    /// Run the block even if no server answers yet, and keep trying in the background.
+    pub retry_first_connect: bool = false,
+    /// Try servers in random order, to spread clients over a cluster.
+    pub shuffle_servers: bool = true,
+    /// Also use cluster members that the server tells us about.
+    pub discover_servers: bool = true,
+    /// Limit for queued data. Publishing waits for room while connected and fails while not.
+    pub max_queued_bytes: u64 = 8_388_608,
+}
+
+/// Hides the password and token.
+impl std.Show for Server {
+    fn show(x: Self, mut s: str) {
+        s.push("Server { ${x.address()}, user: \"")
+        s.push(x.user)
+        s.push("\", password: <redacted>, token: <redacted> }")
+    }
 }
 
 /// Hides the password and token.
 impl std.Show for Config {
     fn show(x: Self, mut s: str) {
-        s.push("Config { host: \"")
-        s.push(x.host)
-        s.push("\", port: ")
-        s.push_u64(x.port.to_u64())
+        s.push("Config { servers: ")
+        x.servers.show(mut s)
         s.push(", user: \"")
         s.push(x.user)
         s.push("\", password: <redacted>, token: <redacted>, name: \"")
         s.push(x.name)
         s.push("\" }")
     }
+}
+
+/// `host:port`, with brackets around an IPv6 host.
+pub fn Server.address(s: Server) -> str {
+    if s.host.contains(":") { "[${s.host}]:${s.port}" } else { "${s.host}:${s.port}" }
 }
 
 priv fn url_decode(s: str) -> str fails { Error } {
@@ -57,18 +92,26 @@ priv fn has_blank_or_control(bs: [u8]) -> bool {
     false
 }
 
-/// Parses `nats://[user:password@ | token@]host[:port]`. IPv6 hosts need brackets.
-/// Credentials may be percent-encoded.
-pub fn Config.from_url(url: str) -> Config fails { Error } {
+/// Settings for one URL or several separated by commas; see [[Server.from_url]].
+pub fn Config.from_url(urls: str) -> Config fails { Error } {
+    let servers: Vec<Server> = []
+    for url in urls.split(",") { servers.push(Server.from_url(url.trim())?) }
+    Config { servers }
+}
+
+/// Parses `nats://[user:password@ | token@]host[:port]`; `nats://` may be left out. IPv6 hosts need
+/// brackets. Credentials may be percent-encoded.
+pub fn Server.from_url(url: str) -> Server fails { Error } {
     if url.starts_with("tls://") { fail Error.Unsupported("TLS is not supported") }
-    if !url.starts_with("nats://") { fail Error.Config("URL must start with nats://") }
     if has_blank_or_control(url) { fail Error.Config("URL contains whitespace or control characters") }
-    let rest: str = url[7..].clone()
+    let rest: str = url.clone()
+    if rest.starts_with("nats://") { rest = rest[7..].clone() }
+    if rest.contains("://") { fail Error.Config("URL must start with nats://") }
     if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
     if rest.contains("/") || rest.contains("?") || rest.contains("#") {
         fail Error.Config("URL must not have a path, query or fragment")
     }
-    let config = Config {}
+    let server = Server {}
     let at = rest.find("@") ?? std.u64.MAX
     if at != std.u64.MAX {
         let creds: str = rest[0..at].clone()
@@ -76,29 +119,29 @@ pub fn Config.from_url(url: str) -> Config fails { Error } {
         if rest.contains("@") { fail Error.Config("percent-encode @ in URL credentials") }
         let colon = creds.find(":") ?? std.u64.MAX
         if colon == std.u64.MAX {
-            config.token = url_decode(creds)?
+            server.token = url_decode(creds)?
         } else {
-            config.user = url_decode(creds[0..colon])?
-            config.password = url_decode(creds[colon + 1..])?
+            server.user = url_decode(creds[0..colon])?
+            server.password = url_decode(creds[colon + 1..])?
         }
     }
     if rest.starts_with("[") {
         let end = rest.find("]") catch { _ => fail Error.Config("unclosed [ in URL host") }
-        config.host = rest[1..end].clone()
+        server.host = rest[1..end].clone()
         let tail: str = rest[end + 1..].clone()
         if tail.len() > 0 {
             if !tail.starts_with(":") { fail Error.Config("unexpected text after ] in URL host") }
-            config.port = parse_port(tail[1..])?
+            server.port = parse_port(tail[1..])?
         }
     } else {
         let colon = rest.find(":") ?? std.u64.MAX
         if colon == std.u64.MAX {
-            config.host = rest.clone()
+            server.host = rest.clone()
         } else {
-            config.host = rest[0..colon].clone()
-            config.port = parse_port(rest[colon + 1..])?
+            server.host = rest[0..colon].clone()
+            server.port = parse_port(rest[colon + 1..])?
         }
     }
-    if config.host.len() == 0 { fail Error.Config("URL has no host") }
-    config
+    if server.host.len() == 0 { fail Error.Config("URL has no host") }
+    server
 }

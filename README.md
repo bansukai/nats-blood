@@ -33,8 +33,9 @@ The program must provide tasks, for example `provide { std.tasks.PoolTasks } { .
 | `conn.request` | Sends a request and waits for one reply. |
 | `conn.flush`, `conn.rtt` | Waits until the server has processed everything queued so far; times a round trip. |
 | `conn.drain` | Ends all subscriptions without losing messages already sent to them. |
-| `conn.next_event`, `conn.try_next_event` | Server errors, slow subscriptions and server shutdown notices. |
-| `conn.stats`, `conn.server_info`, `conn.is_open`, `sub.len`, `sub.dropped` | Looking at the state. |
+| `conn.next_event`, `conn.try_next_event` | Lost and new connections, server errors, slow subscriptions, shutdown notices. |
+| `conn.reconnect`, `conn.server` | Moves to another server now; shows the current one. |
+| `conn.stats`, `conn.server_info`, `conn.status`, `sub.len`, `sub.dropped` | Looking at the state. |
 
 ## Know before using it
 
@@ -46,11 +47,15 @@ The program must provide tasks, for example `provide { std.tasks.PoolTasks } { .
   `Event.ServerError`, and the connection stays open.
 - **Slow readers lose messages.** Each subscription keeps up to 65,536 unread messages or 64 MiB,
   then drops new ones, counts them in `sub.dropped()` and sends `Event.SlowConsumer`.
-- **No reconnecting yet.** When the connection is lost, subscriptions end and calls fail with the
-  reason.
+- **A lost connection comes back.** Subscriptions are restored and publishes still in the queue are
+  sent, but messages on their way at that moment can be lost, as with any core NATS client. While
+  offline, `publish` queues up to 8 MiB and then fails with `Error.Disconnected`. After 60 failed
+  attempts per server, everything ends with the last error.
 
-Not supported: TLS, NKEY/JWT credentials, clusters (only the given server is tried)
-and JetStream. Passwords and tokens are sent unencrypted, so use it only on a network you trust.
+`Config.from_url` takes several URLs separated by commas, and other members of a cluster are found
+automatically.
+
+Not supported: TLS, NKEY/JWT credentials and JetStream. Passwords and tokens are sent unencrypted, so use it only on a network you trust.
 
 ## Develop
 

@@ -2,8 +2,6 @@
 /// the socket; everything here queues work for it or waits for what it receives.
 namespace nats
 
-/// Publishers wait once this much is queued, so a slow network can't use up all memory.
-priv const MAX_QUEUED: u64 = 8_388_608
 priv const MAX_EVENTS: u64 = 256
 
 /// Something that happened to the connection outside any one call.
@@ -15,6 +13,21 @@ pub enum Event {
     SlowConsumer { subject: str },
     /// The server is about to shut down.
     LameDuck,
+    /// The connection was lost, for this reason.
+    Disconnected(Error),
+    /// Connected again, or for the first time with `retry_first_connect`.
+    Connected { server: str },
+    /// An attempt to connect again failed.
+    ConnectFailed { server: str, error: Error },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Connected,
+    /// Trying to connect again.
+    Reconnecting,
+    /// Shut down for good.
+    Closed,
 }
 
 /// Traffic counted since connecting.
@@ -24,6 +37,8 @@ pub struct Stats {
     pub in_bytes: u64 = 0,
     pub out_msgs: u64 = 0,
     pub out_bytes: u64 = 0,
+    /// Times the connection was lost and made again.
+    pub reconnects: u64 = 0,
 }
 
 pub struct PublishOptions {
@@ -54,6 +69,7 @@ priv linear struct Route {
     sink: std.sync.Sink<Msg>,
     meter: Shared<Meter>,
     subject: str,
+    queue: str,
     max_msgs: u64,
     max_pending_bytes: u64,
     received: u64,
@@ -71,6 +87,12 @@ priv linear struct State {
     waker: Option<std.sys.Waker>,
     tx: std.bytes.Bytes,
     info: ServerInfo,
+    /// Address of the current or last server.
+    server: str,
+    /// While false, only publishes and PINGs are queued: subscriptions are sent on reconnecting.
+    online: bool,
+    /// Set by [[Conn.reconnect]].
+    renew: bool,
     routes: std.SlotMap<Route>,
     requests: std.SlotMap<std.sync.Sink<Msg>>,
     waiters: std.SlotMap<Waiter>,
@@ -90,9 +112,7 @@ pub struct Conn {
     priv events: std.sync.Channel<Event>,
     /// Signals that queued data has gone out.
     priv room: std.sync.Channel<()>,
-    priv ping_interval: std.time.Duration,
-    priv max_pings_out: u64,
-    priv close_timeout: std.time.Duration,
+    priv max_queued: u64,
 }
 
 /// A stream of messages. Give it back with [[Conn.unsubscribe]].
@@ -113,6 +133,11 @@ priv fn end_reason(c: Conn) -> Error {
     c.state.with { mut st => if st.ended is .Some(err) { err.clone() } else { Error.Closed } }
 }
 
+/// Like [[end_reason]], for calls that also end when the connection is only interrupted.
+priv fn lost_reason(c: Conn) -> Error {
+    c.state.with { mut st => if st.ended is .Some(err) { err.clone() } else { Error.Disconnected } }
+}
+
 /// Runs `write` on the output buffer once there is room. The I/O task only needs waking when the
 /// buffer was empty: otherwise it already knows there is work.
 priv fn enqueue(c: Conn, write: (mut State) -> Result<(), Error> from { write }) fails { Error } {
@@ -122,8 +147,8 @@ priv fn enqueue(c: Conn, write: (mut State) -> Result<(), Error> from { write })
                 .Err(err.clone())
             } else if st.stopping {
                 .Err(.Closed)
-            } else if st.tx.len() >= MAX_QUEUED {
-                .Ok(false)
+            } else if st.tx.len() >= c.max_queued {
+                if st.online { .Ok(false) } else { .Err(.Disconnected) }
             } else {
                 let idle = st.tx.is_empty()
                 let wrote = write(mut st)
@@ -177,13 +202,16 @@ pub fn Conn.subscribe(c: Conn, subject: str, options: SubscribeOptions = Subscri
             sink: messages.sink(),
             meter: meter.share(),
             subject: subject.clone(),
+            queue: options.queue.clone(),
             max_msgs: options.max_msgs,
             max_pending_bytes: options.max_pending_bytes,
             received: 0,
             slow: false,
         })
-        encode_sub(mut st.tx, subject, options.queue, sid_of(key))
-        if options.max_msgs > 0 { encode_unsub(mut st.tx, sid_of(key), options.max_msgs) }
+        if st.online {
+            encode_sub(mut st.tx, subject, options.queue, sid_of(key))
+            if options.max_msgs > 0 { encode_unsub(mut st.tx, sid_of(key), options.max_msgs) }
+        }
         if idle { wake(st) }
         .Ok(key)
     } }
@@ -206,7 +234,7 @@ pub fn Conn.unsubscribe(c: Conn, move sub: Subscription) {
     c.state.with { mut st => {
         if st.routes.remove(key) is .Some(route) {
             end_route(move route)
-            if st.ended is .None {
+            if st.online {
                 let idle = st.tx.is_empty()
                 encode_unsub(mut st.tx, sid_of(key), 0)
                 if idle { wake(st) }
@@ -260,7 +288,8 @@ pub fn Subscription.dropped(s: Subscription) -> u64 { s.meter.with { m => m.drop
 
 // Waiting for the server
 
-/// Waits until the server has processed everything queued before this call.
+/// Waits until the server has processed everything queued before this call. Fails with
+/// `Disconnected` if the connection is lost meanwhile, as some messages may be lost with it.
 pub fn Conn.flush(c: Conn, timeout: std.time.Duration) fails { Error } {
     let done = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move done)
@@ -278,7 +307,7 @@ pub fn Conn.flush(c: Conn, timeout: std.time.Duration) fails { Error } {
         .Ok(_) => (),
         .Err(why) => {
             c.state.with { mut st => { if st.waiters.remove(key) is .Some(w) { end_waiter(move w) } } }
-            if why is .Closed { fail end_reason(c) }
+            if why is .Closed { fail lost_reason(c) }
             fail .Timeout("server did not answer in time")
         }
     }
@@ -301,6 +330,7 @@ pub fn Conn.rtt(c: Conn, timeout: std.time.Duration) -> std.time.Duration needs 
 /// tasks can answer what they have left.
 pub fn Conn.drain(c: Conn, timeout: std.time.Duration) fails { Error } {
     enqueue(c) { mut st => {
+        if !st.online { return .Err(.Disconnected) }
         st.draining = true
         for key in st.routes.keys_view() { encode_unsub(mut st.tx, sid_of(key), 0) }
         .Ok(())
@@ -326,7 +356,7 @@ pub fn Conn.request(c: Conn, subject: str, payload: [u8], timeout: std.time.Dura
         let idle = st.tx.is_empty()
         if !st.inbox_ready {
             // All replies share one subscription.
-            encode_sub(mut st.tx, "${st.inbox}*", "", 0)
+            if st.online { encode_sub(mut st.tx, "${st.inbox}*", "", 0) }
             st.inbox_ready = true
         }
         let key = st.requests.insert(answer.sink())
@@ -368,5 +398,20 @@ pub fn Conn.server_info(c: Conn) -> ServerInfo { c.state.with { mut st => st.inf
 
 pub fn Conn.stats(c: Conn) -> Stats { c.state.with { mut st => st.stats } }
 
-/// False once the connection has failed or shut down.
-pub fn Conn.is_open(c: Conn) -> bool { c.state.with { mut st => st.ended is .None && !st.stopping } }
+pub fn Conn.status(c: Conn) -> Status {
+    c.state.with { mut st =>
+        if st.stopping || st.ended is .Some(_) { Status.Closed } else if st.online { Status.Connected } else { Status.Reconnecting }
+    }
+}
+
+/// Address of the current server, or of the last one while reconnecting.
+pub fn Conn.server(c: Conn) -> str { c.state.with { mut st => st.server.clone() } }
+
+/// Drops the current connection and makes a new one, for example to spread clients again after a
+/// cluster has grown. Does not wait for it.
+pub fn Conn.reconnect(c: Conn) {
+    c.state.with { mut st => {
+        st.renew = true
+        wake(st)
+    } }
+}

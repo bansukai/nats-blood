@@ -2,7 +2,7 @@
 namespace nats
 
 @derive(Copy, Eq)
-priv enum Server {
+priv enum Mode {
     /// Answers PINGs and every request with its own payload.
     Echo,
     /// Goes quiet after login.
@@ -12,7 +12,7 @@ priv enum Server {
 }
 
 /// Accepts one connection and plays `mode` until the client hangs up. Returns all it received.
-priv fn serve(listener: std.os.Fd, mode: Server) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+priv fn serve(listener: std.os.Fd, mode: Mode) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, "INFO {\"max_payload\":1000000,\"headers\":true}\r\n")?
@@ -45,14 +45,14 @@ priv fn serve(listener: std.os.Fd, mode: Server) -> str needs { std.sys.Net } fa
 }
 
 /// Runs `body` as a client of a fake server, returning its result and what the server received.
-priv fn against<T: std.Portable>(mode: Server, config: Config, body: (Conn) -> T from { body }) -> (T, str)
+priv fn against<T: std.Portable>(mode: Mode, config: Config, body: (Conn) -> T from { body }) -> (T, str)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     scope {
         let server = fork { serve(listener, mode) ?? "(server failed)" }
-        let got: Result<T, Error> = try connect(Config { port, ..config.clone() }) { c => body(c) }
+        let got: Result<T, Error> = try connect(Config { servers: [Server { port }], ..config.clone() }) { c => body(c) }
         let seen = server.join_ok()
         (got?, seen)
     }
@@ -96,10 +96,10 @@ test "tasks share a connection and get their own replies" {
 
 test "a silent server ends every wait" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-        let (ok, _) = against(.Silent, Config { ping_interval: std.time.millis(20) }) { c => {
+        let (ok, _) = against(.Silent, Config { ping_interval: std.time.millis(20), reconnect: false }) { c => {
             let asked = try c.request("svc", "x", soon())
             let flushed = try c.flush(soon())
-            asked == .Err(.Stale) && flushed == .Err(.Stale) && c.next_event() is .None && !c.is_open()
+            asked == .Err(.Stale) && flushed == .Err(.Stale) && c.next_event() == .Some(.Disconnected(.Stale)) && c.next_event() is .None && c.status() == .Closed
         } }?
         assert ok
     }
@@ -109,7 +109,7 @@ test "a request times out without hurting the connection" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let (ok, _) = against(.Silent, Config {}) { c => {
             let asked = try c.request("svc", "x", std.time.millis(20))
-            asked is .Err(.Timeout(_)) && c.is_open()
+            asked is .Err(.Timeout(_)) && c.status() == .Connected
         } }?
         assert ok
     }
@@ -117,7 +117,7 @@ test "a request times out without hurting the connection" {
 
 test "a lost connection ends subscriptions and calls" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-        let (ok, _) = against(.HangUp, Config {}) { c => {
+        let (ok, _) = against(.HangUp, Config { reconnect: false }) { c => {
             let r: Result<bool, Error> = try {
                 let sub = c.subscribe("a")?
                 defer c.unsubscribe(move sub)
@@ -133,7 +133,59 @@ test "a lost connection ends subscriptions and calls" {
 
 test "nobody listening is an error, not a hang" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
-        let r: Result<bool, Error> = try connect(Config { port: 1 }) { _c => true }
+        let r: Result<bool, Error> = try connect(Config { servers: [Server { port: 1 }] }) { _c => true }
         assert r is .Err(.Io(_))
+    }
+}
+
+/// Hangs up on the first client after its first PUB, then serves the next one until it leaves.
+/// Returns what the second connection received.
+priv fn serve_twice(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let _ = serve(listener, .HangUp)?
+    serve(listener, .Echo)?
+}
+
+test "subscriptions and unsent messages survive a lost connection" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let config = Config { servers: [Server { port }], reconnect_wait: std.time.millis(100), reconnect_jitter: std.time.seconds(0) }
+        let (ok, seen) = scope {
+            let server = fork { serve_twice(listener) ?? "(server failed)" }
+            let got: Result<Result<bool, Error>, Error> = try connect(config) { c => try ride_out(c) }
+            (got, server.join_ok())
+        }
+        assert ok == .Ok(.Ok(true))
+        assert seen.contains("PING\r\nSUB keep q ") && seen.contains("PUB while.away 2\r\nhi\r\n")
+        assert !seen.contains("SUB gone")
+    }
+}
+
+priv fn ride_out(c: Conn) -> bool fails { Error } {
+    let keep = c.subscribe("keep", SubscribeOptions { queue: "q" })?
+    defer c.unsubscribe(move keep)
+    let gone = c.subscribe("gone")?
+    c.unsubscribe(move gone)
+    c.publish("hang.up", "")?
+    if !(c.next_event() is .Some(.Disconnected(_))) { return false }
+    if c.status() != .Reconnecting { return false }
+    c.publish("while.away", "hi")?
+    if !(c.next_event() is .Some(.Connected { .. })) { return false }
+    (c.request("svc", "x", soon())?.text() ?? "") == "x" && c.stats().reconnects == 1
+}
+
+test "the block can start before any server answers" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let config = Config { servers: [Server { port: 1 }], retry_first_connect: true, max_reconnects: .Some(3), reconnect_wait: std.time.millis(5), max_queued_bytes: 20 }
+        let ok = connect(config) { c => {
+            let early = try c.publish("a", "fits")
+            let full = try c.publish("a", "0123456789")
+            let more = try c.publish("a", "")
+            let fails: u64 = 0
+            while c.next_event() is .Some(e) { if e is .ConnectFailed { .. } { fails += 1 } }
+            early is .Ok(_) && full is .Ok(_) && more == .Err(.Disconnected) && fails == 3 && c.status() == .Closed
+        } }?
+        assert ok
     }
 }

@@ -1,0 +1,56 @@
+namespace nats
+
+priv fn pool_of(n: u64) -> Pool fails { Error } {
+    provide { std.sys.Random.Fixed } {
+        new_pool(Config { servers: [Server { host: "h$i" } for i in 0..n], shuffle_servers: false })?
+    }
+}
+
+test "servers take turns" {
+    let p = pool_of(3)?
+    assert [pool_next(mut p).host.clone() for _ in 0..4] == ["h0", "h1", "h2", "h0"]
+}
+
+test "shuffling keeps every server" {
+    let p = provide { std.sys.Random.Fixed } { new_pool(Config { servers: [Server { host: "h$i" } for i in 0..5] })? }
+    let hosts = [pool_next(mut p).host.clone() for _ in 0..5]
+    hosts.sort()
+    assert hosts == ["h0", "h1", "h2", "h3", "h4"]
+}
+
+test "a server is dropped after too many failures in a row" {
+    let p = pool_of(2)?
+    let down = Error.Io("down")
+    let _ = pool_next(mut p)
+    assert pool_failed(mut p, down, .Some(2))
+    let _ = pool_next(mut p)
+    pool_accepted(mut p)
+    let _ = pool_next(mut p)
+    assert pool_failed(mut p, down, .Some(2))
+    assert p.list.len() == 1 && pool_next(mut p).host == "h1"
+    assert pool_failed(mut p, down, .Some(2))
+    let _ = pool_next(mut p)
+    assert !pool_failed(mut p, down, .Some(2))
+}
+
+test "refused credentials get one more chance" {
+    let p = pool_of(1)?
+    let no = Error.Auth("no")
+    let _ = pool_next(mut p)
+    assert pool_failed(mut p, no, .None)
+    assert pool_failed(mut p, .Io("down"), .None)
+    assert pool_failed(mut p, no, .None)
+    assert !pool_failed(mut p, no, .None)
+}
+
+test "discovered servers follow the cluster" {
+    let p = pool_of(1)?
+    pool_discover(mut p, ["h0:4222", "x:1", "[::1]:2"])
+    assert [c.server.address() for c in p.list] == ["x:1", "[::1]:2", "h0:4222"]
+    let _ = pool_next(mut p)
+    pool_discover(mut p, ["y:3"])
+    // `x` is in use and `h0` was configured, so both stay.
+    assert [c.server.address() for c in p.list] == ["y:3", "h0:4222", "x:1"]
+    pool_discover(mut p, [])
+    assert p.list.len() == 3
+}

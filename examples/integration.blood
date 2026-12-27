@@ -144,7 +144,7 @@ priv fn drains(a: nats.Conn, b: nats.Conn) needs { std.sys.Stdio, std.sys.Clock 
         }
         .Err(_) => (),
     }
-    assert a.rtt(wait())?.ns > 0 && a.is_open() && b.is_open()
+    assert a.rtt(wait())?.ns > 0 && a.status() == .Connected && b.status() == .Connected
     assert a.try_next_event() is .None && b.try_next_event() is .None
     say("ok drain")
 }

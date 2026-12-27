@@ -24,6 +24,8 @@ pub enum Error {
     NoResponders,
     /// The subscription has ended and has no messages left.
     SubscriptionEnded,
+    /// The connection to the server was lost. Unless reconnecting is off, it may come back.
+    Disconnected,
     /// The server stopped answering PINGs.
     Stale,
     /// The server needs a feature this client lacks, such as TLS.

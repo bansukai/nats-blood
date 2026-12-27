@@ -1,0 +1,456 @@
+/// The task that owns the socket. Everything else reaches it through [[State]].
+namespace nats
+
+priv const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
+/// Reads per turn, so that a flood of messages can't hold up writes.
+priv const READS_PER_TURN: u64 = 16
+
+priv struct Io {
+    poll: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    /// Bytes being written, and how many of them have gone out.
+    out: std.bytes.Bytes,
+    sent: u64,
+    rx: std.bytes.Bytes,
+    rx_pos: u64,
+    watching_write: bool,
+    /// The server has sent INFO that the pool has not seen.
+    new_info: bool,
+    ping_interval: std.time.Duration,
+    max_pings_out: u64,
+    close_timeout: std.time.Duration,
+    next_ping: u64,
+    /// PONGs received by the last keep-alive check, and checks since then without a new one.
+    seen_pongs: u64,
+    unanswered: u64,
+    /// When to give up closing; set once the connection is stopping.
+    stop_by: u64,
+    /// Everything is sent and the server has been told; waiting for it to hang up.
+    hung_up: bool,
+}
+
+/// Runs until the block ends or no server can be reached. `start` holds the first connection.
+priv fn run_io(c: Conn, config: Config, pool: Pool, start: std.sync.Mutex<Option<Link>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let first = start.with { mut s => std.mem.replace(mut s, .None) }
+    let opened: Result<Io, Error> = try open_io(c)
+    match move opened {
+        .Ok(io) => {
+            let servers = pool.clone()
+            let reason = keep_connected(mut io, c, config, mut servers, move first)
+            std.sys.Poll.close(mut io.poll) ?? ()
+            finish(c, reason)
+        }
+        .Err(err) => {
+            drop_link(move first)
+            finish(c, err)
+        }
+    }
+}
+
+/// Uses one connection after another. Returns why it stopped.
+priv fn keep_connected(mut io: Io, c: Conn, config: Config, mut pool: Pool, move first: Option<Link>) -> Error needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop (current: Option<Link> = move first) {
+        match move current {
+            .Some(link) => {
+                let done: Result<(), Error> = try run_link(mut io, link, c, config, mut pool)
+                drop_link(.Some(move link))
+                let .Err(err) = done else { return .Closed }
+                go_offline(mut io, c, err)
+                if !config.reconnect || is_final(err) { return err }
+            }
+            .None => (),
+        }
+        match move (try find_link(mut io, c, config, mut pool)) {
+            .Ok(next) => {
+                c.state.with { mut st => go_online(mut st, next) }
+                let _ = c.events.try_send(.Connected { server: next.server.clone() })
+                continue(.Some(move next))
+            }
+            .Err(err) => return err,
+        }
+    }
+}
+
+/// Errors that another connection would only run into again.
+priv fn is_final(err: Error) -> bool {
+    match err {
+        .Protocol(_) => true,
+        .Server(text) => text.starts_with("Unknown Protocol") || text.starts_with("Parser Error") || text.starts_with("Invalid Client Protocol"),
+        _ => false,
+    }
+}
+
+/// Serves one connection. Succeeds when a stopping connection is finished.
+priv fn run_link(mut io: Io, link: Link, c: Conn, config: Config, mut pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    start_io(mut io, link, config)?
+    defer { std.sys.Poll.deregister_fd(mut io.poll, link.fd.borrow()) ?? () }
+    receive(mut io, c)?
+    loop {
+        if io.new_info {
+            io.new_info = false
+            if config.discover_servers { pool_discover(mut pool, c.server_info().connect_urls) }
+        }
+        if !io_turn(mut io, link.fd, c, .None)? { return }
+    }
+}
+
+/// Queues everything a new server must know, ahead of what is already waiting.
+priv fn go_online(mut st: State, link: Link) {
+    if st.server.len() > 0 { st.stats.reconnects += 1 }
+    st.info = link.info.clone()
+    st.server = link.server.clone()
+    st.online = true
+    st.renew = false
+    let queued = std.mem.replace(mut st.tx, std.bytes.Bytes.new())
+    if st.inbox_ready { encode_sub(mut st.tx, "${st.inbox}*", "", 0) }
+    for key in st.routes.keys_view() {
+        let .Some(route) = st.routes.get_view(key) else { continue }
+        encode_sub(mut st.tx, route.subject, route.queue, sid_of(key))
+        if route.max_msgs > 0 { encode_unsub(mut st.tx, sid_of(key), route.max_msgs - route.received) }
+    }
+    st.tx.push_bytes(queued)
+}
+
+/// Keeps the publishes that were not sent yet, and ends what can't outlive the connection.
+priv fn go_offline(mut io: Io, c: Conn, reason: Error) {
+    c.state.with { mut st => {
+        let keep = std.bytes.Bytes.new()
+        keep_publishes(io.out, io.sent, mut keep)
+        keep_publishes(st.tx, 0, mut keep)
+        st.tx = move keep
+        st.online = false
+        st.pings = 0
+        st.pongs = 0
+        std.mem.replace(mut st.waiters, std.SlotMap.new<Waiter>()).into_values().drain_with(fail_waiter)
+        if st.draining { end_routes(mut st) }
+    } }
+    let _ = c.events.try_send(.Disconnected(reason.clone()))
+}
+
+/// Tries servers until one accepts, pausing after each round.
+priv fn find_link(mut io: Io, c: Conn, config: Config, mut pool: Pool) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let tried: u64 = 0
+    loop {
+        tried += 1
+        if tried >= pool.list.len() {
+            pause(mut io, c, config)?
+            tried = 0
+        }
+        if gave_up(mut io, c, config) { fail .Closed }
+        let server = pool_next(mut pool)
+        match move (try open_link(server, config)) {
+            .Ok(link) => {
+                pool_accepted(mut pool)
+                return link
+            }
+            .Err(err) => {
+                let _ = c.events.try_send(.ConnectFailed { server: server.address(), error: err.clone() })
+                if !pool_failed(mut pool, err, config.max_reconnects) { fail err }
+            }
+        }
+    }
+}
+
+/// Whether the block has ended and there is nothing left to send, or no time left to send it.
+priv fn gave_up(mut io: Io, c: Conn, config: Config) -> bool needs { std.sys.Clock } {
+    let (stopping, empty) = c.state.with { mut st => (st.stopping, st.tx.is_empty()) }
+    if !stopping { return false }
+    if io.stop_by == std.u64.MAX { io.stop_by = deadline_after(config.close_timeout) }
+    empty || expired(io.stop_by)
+}
+
+/// Waits before the next round, unless the block ends or [[Conn.reconnect]] asks for one now.
+priv fn pause(mut io: Io, c: Conn, config: Config) needs { std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let jitter = nanos(config.reconnect_jitter)
+    let extra = if jitter > 0 { random_u64()? % jitter } else { 0 }
+    let until = std.u64.saturating_add(deadline_after(config.reconnect_wait), extra)
+    while !expired(until) && !gave_up(mut io, c, config) {
+        let renew = c.state.with { mut st => std.mem.replace(mut st.renew, false) }
+        if renew { return }
+        let limit = std.num.min<u64>(until, io.stop_by)
+        let now = std.sys.Clock.now()
+        io.wait(if limit > now { limit - now } else { 0 })?
+    }
+}
+
+/// Records why the connection ended and wakes everyone waiting on it.
+priv fn finish(c: Conn, reason: Error) {
+    c.state.with { mut st => {
+        st.ended = .Some(reason.clone())
+        st.online = false
+        end_all(mut st)
+    } }
+    std.sync.Channel.close(c.events)
+    std.sync.Channel.close(c.room)
+}
+
+priv fn open_io(c: Conn) -> Io needs { std.sys.Poll } fails { Error } {
+    let poll = std.sys.Poll.open() catch { err => fail io_error(err) }
+    let waker: Result<std.sys.Waker, std.sys.IoError> = try poll.waker(std.sys.WAKE_TOKEN)
+    match move waker {
+        .Ok(w) => c.state.with { mut st => release_waker(std.mem.replace(mut st.waker, .Some(move w))) },
+        .Err(err) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            fail io_error(err)
+        }
+    }
+    Io {
+        poll: move poll,
+        events: [],
+        out: std.bytes.Bytes.new(),
+        sent: 0,
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0,
+        watching_write: false,
+        new_info: false,
+        ping_interval: std.time.seconds(0),
+        max_pings_out: 0,
+        close_timeout: std.time.seconds(0),
+        next_ping: 0,
+        seen_pongs: 0,
+        unanswered: 0,
+        stop_by: std.u64.MAX,
+        hung_up: false,
+    }
+}
+
+/// Prepares for a new connection.
+priv fn start_io(mut io: Io, link: Link, config: Config) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    io.out.clear()
+    io.sent = 0
+    io.rx = link.rx.clone()
+    io.rx_pos = link.rx_pos
+    io.watching_write = false
+    io.new_info = true
+    io.ping_interval = config.ping_interval
+    io.max_pings_out = config.max_pings_out
+    io.close_timeout = config.close_timeout
+    io.next_ping = deadline_after(config.ping_interval)
+    io.seen_pongs = 0
+    io.unanswered = 0
+    try { std.sys.Poll.register_fd(mut io.poll, link.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))? } catch {
+        err => fail io_error(err)
+    }
+}
+
+/// Waits for the socket or a wake-up; results are in `io.events`.
+priv fn Io.wait(mut io: Io, limit: u64) needs { std.sys.Poll } fails { Error } {
+    io.events.clear()
+    let _: u64 = std.sys.Poll.wait(mut io.poll, mut io.events, .Some(limit)) catch {
+        err => if err.is_interrupted() { 0 } else { fail io_error(err) }
+    }
+}
+
+/// Sends what is queued, then waits for something to do and does it. Returns false once a stopping
+/// connection is finished. `max_wait` limits the wait in tests.
+///
+/// Closing a socket that still has unread data can destroy data on its way to the server. So a
+/// stopping connection sends everything, closes only its own direction, and reads until the server
+/// has taken it all and closes too.
+priv fn io_turn(mut io: Io, fd: std.os.Fd, c: Conn, max_wait: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    keep_alive(mut io, c)?
+    let sent_all = if io.hung_up { true } else { send_queued(mut io, fd, c)? }
+    let (stopping, renew) = c.state.with { mut st => (st.stopping, st.renew) }
+    if renew && !stopping { fail .Disconnected }
+    if stopping {
+        if io.stop_by == std.u64.MAX { io.stop_by = deadline_after(io.close_timeout) }
+        if expired(io.stop_by) { return false }
+        if sent_all && !io.hung_up {
+            try { std.sys.Net.shutdown_write(fd)? } catch { err => fail io_error(err) }
+            io.hung_up = true
+        }
+    }
+    watch_write(mut io, fd, !sent_all)?
+    let until = std.num.min<u64>(io.next_ping, io.stop_by)
+    let now = std.sys.Clock.now()
+    let wait = if until > now { until - now } else { 0 }
+    if max_wait is .Some(limit) { wait = std.num.min<u64>(wait, limit) }
+    io.wait(wait)?
+    let readable = false
+    for ev in io.events {
+        if ev.token.raw == SOCKET.raw && (ev.readable || ev.hangup || ev.error) { readable = true }
+    }
+    if !readable { return true }
+    if io.hung_up { return discard_ready(mut io, fd)? }
+    read_ready(mut io, fd, c)?
+    true
+}
+
+/// Throws away what the server still sends. Returns false once it has hung up.
+priv fn discard_ready(mut io: Io, fd: std.os.Fd) -> bool needs { std.sys.Net } fails { Error } {
+    io.rx.clear()
+    let n: u64 = std.sys.Net.recv_upto(fd, mut io.rx, READ_CHUNK) catch {
+        err => if err.kind is .WouldBlock || err.is_interrupted() { 1 } else { fail io_error(err) }
+    }
+    n > 0
+}
+
+/// Queues a PING when one is due, and fails after too many checks without any PONG. Counting
+/// checks rather than PINGs keeps many `flush` calls at once from looking like a dead server.
+priv fn keep_alive(mut io: Io, c: Conn) needs { std.sys.Clock } fails { Error } {
+    if io.hung_up || !expired(io.next_ping) { return }
+    io.next_ping = deadline_after(io.ping_interval)
+    let alive = c.state.with { mut st => {
+        io.unanswered = if st.pings > st.pongs && st.pongs == io.seen_pongs { io.unanswered + 1 } else { 0 }
+        io.seen_pongs = st.pongs
+        if io.unanswered >= io.max_pings_out {
+            false
+        } else {
+            st.tx.push_str("PING\r\n")
+            st.pings += 1
+            true
+        }
+    } }
+    if !alive { fail .Stale }
+}
+
+/// Writes until everything queued is out (true) or the socket is full (false).
+priv fn send_queued(mut io: Io, fd: std.os.Fd, c: Conn) -> bool needs { std.sys.Net } fails { Error } {
+    loop {
+        if io.sent == io.out.len() {
+            io.out.clear()
+            io.sent = 0
+            c.state.with { mut st => std.mem.swap(mut st.tx, mut io.out) }
+            if io.out.is_empty() { return true }
+            let _ = c.room.try_send(())
+        }
+        let n: Option<u64> = try { .Some(std.sys.Net.send_from(fd, io.out, io.sent)?) } catch {
+            err => if err.kind is .WouldBlock { .None } else if err.is_interrupted() { .Some(0) } else { fail io_error(err) }
+        }
+        match n {
+            .Some(k) => io.sent += k,
+            .None => return false,
+        }
+    }
+}
+
+priv fn watch_write(mut io: Io, fd: std.os.Fd, on: bool) needs { std.sys.Poll } fails { Error } {
+    if io.watching_write == on { return }
+    let want = std.sys.Interest.of(.Readable)
+    if on { want = want.with(.Writable) }
+    try { std.sys.Poll.modify_fd(mut io.poll, fd.borrow(), SOCKET, want)? } catch { err => fail io_error(err) }
+    io.watching_write = on
+}
+
+priv fn read_ready(mut io: Io, fd: std.os.Fd, c: Conn) needs { std.sys.Net } fails { Error } {
+    for _ in 0..READS_PER_TURN {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut io.rx, READ_CHUNK)?) } catch {
+            err => if err.kind is .WouldBlock || err.is_interrupted() { .None } else { fail io_error(err) }
+        }
+        let .Some(n) = got else { return }
+        if n == 0 { fail .Io("server closed the connection") }
+        receive(mut io, c)?
+        if n < READ_CHUNK { return }
+    }
+}
+
+/// Handles every complete frame in the read buffer.
+priv fn receive(mut io: Io, c: Conn) fails { Error } {
+    let failed: Option<Error> = c.state.with { mut st => {
+        let err: Option<Error> = .None
+        while err is .None {
+            let parsed: Result<Option<(Frame, u64)>, Error> = try parse_frame(io.rx, io.rx_pos)
+            match move parsed {
+                .Ok(.Some((frame, end))) => {
+                    io.rx_pos = end
+                    if frame is .Info(_) { io.new_info = true }
+                    err = handle(mut st, c.events, move frame)
+                }
+                .Ok(.None) => break,
+                .Err(bad) => err = .Some(bad),
+            }
+        }
+        err
+    } }
+    io.rx.consume(io.rx_pos)
+    io.rx_pos = 0
+    if failed is .Some(err) { fail err }
+}
+
+/// Acts on one frame. Returns an error if it ends the connection.
+priv fn handle(mut st: State, events: std.sync.Channel<Event>, move frame: Frame) -> Option<Error> {
+    match move frame {
+        .Message(msg) => deliver(mut st, events, move msg),
+        .Ping => st.tx.push_str("PONG\r\n"),
+        .Pong => pong(mut st),
+        .Info(info) => {
+            if info.lame_duck && !st.info.lame_duck { let _ = events.try_send(.LameDuck) }
+            st.info = info
+        }
+        .Ok => (),
+        .Err(text) => {
+            // The server keeps the connection open only for these.
+            if text.starts_with("Permissions Violation") || text.starts_with("Invalid Subject") || text.starts_with("Invalid Publish Subject") {
+                let _ = events.try_send(.ServerError(text))
+            } else {
+                return .Some(server_error(text))
+            }
+        }
+    }
+    .None
+}
+
+priv fn pong(mut st: State) {
+    st.pongs += 1
+    let done = [k for k in st.waiters.keys_view() if waiter_done(st, k)]
+    for key in done {
+        if st.waiters.remove(key) is .Some(w) {
+            let _ = w.sink.try_send(())
+            end_waiter(move w)
+        }
+    }
+}
+
+priv fn waiter_done(st: State, key: std.SlotMap.Key<Waiter>) -> bool {
+    if st.waiters.get_view(key) is .Some(w) { w.target <= st.pongs } else { false }
+}
+
+/// Hands a message to its subscription or request. Messages for ones that are gone are ignored.
+priv fn deliver(mut st: State, events: std.sync.Channel<Event>, move msg: Msg) {
+    st.stats.in_msgs += 1
+    st.stats.in_bytes += msg.payload.len()
+    if msg.sid == 0 {
+        answer_request(mut st, move msg)
+        return
+    }
+    let .Some(key) = std.SlotMap.Key.from_raw<Route>(msg.sid - 1) else { return }
+    let size = msg.payload.len()
+    let .Some(route) = st.routes.get_view(key) else { return }
+    let queued = send_to(route, size, move msg)
+    let last = false
+    try { st.routes.update(key) { mut r => { last = count_message(mut r, events, queued) } }? } catch {
+        std.NotFound { .. } => return
+    }
+    if last {
+        if st.routes.remove(key) is .Some(done) { end_route(move done) }
+    }
+}
+
+priv fn answer_request(mut st: State, move msg: Msg) {
+    if !msg.subject.starts_with(st.inbox) { return }
+    let raw = std.num.parse_u64(msg.subject[st.inbox.len()..]) ?? std.u64.MAX
+    let .Some(key) = std.SlotMap.Key.from_raw<std.sync.Sink<Msg>>(raw) else { return }
+    if st.requests.remove(key) is .Some(sink) {
+        let _ = sink.try_send(move msg)
+        sink.release()
+    }
+}
+
+/// Queues a message unless the subscription is full.
+priv fn send_to(route: Route, size: u64, move msg: Msg) -> bool {
+    let fits = route.meter.with { m => m.pending_bytes.fetch_add(size, .Relaxed) + size <= route.max_pending_bytes }
+    if fits && route.sink.try_send(move msg).is_ok() { return true }
+    route.meter.with { m => {
+        let _ = m.pending_bytes.fetch_sub(size, .Relaxed)
+        let _ = m.dropped.fetch_add(1, .Relaxed)
+    } }
+    false
+}
+
+/// Returns true after the subscription's last message.
+priv fn count_message(mut route: Route, events: std.sync.Channel<Event>, queued: bool) -> bool {
+    route.received += 1
+    if !queued && !route.slow { let _ = events.try_send(.SlowConsumer { subject: route.subject.clone() }) }
+    route.slow = !queued
+    route.max_msgs > 0 && route.received >= route.max_msgs
+}

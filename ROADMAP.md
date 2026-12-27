@@ -37,7 +37,7 @@ Each phase ends usable, tested in memory and against real servers.
 |---|---|---|
 | 0 | Core protocol (**done**) | Publish, subscribe, queue groups, headers, request/reply, user/password and token login |
 | 1 | Shared connection (**done**) | I/O task, sharing between tasks, keep-alive pings, batched writes, flush, drain, auto-unsubscribe, pending limits, statistics, round-trip time, many requests at once |
-| 2 | Staying connected | Server lists and discovery, backoff with jitter, restored subscriptions, buffering while offline, retry on first connect, lame-duck and other events, forced reconnect |
+| 2 | Staying connected (**done**) | Server lists and discovery, backoff with jitter, restored subscriptions, buffering while offline, retry on first connect, lame-duck and other events, forced reconnect |
 | 3 | Security | TLS 1.3, TLS-first handshake, custom roots, NKEY, JWT and `.creds` files |
 | 4 | JetStream | Stream and consumer management, publish with acks (one at a time or many), pull consumers (fetch, continuous), all ack types, ordered and push consumers |
 | 5 | Key-value | Get, put, create, update, delete, purge, history, watch, keys, TTLs |

@@ -1,0 +1,88 @@
+/// The servers to connect to, and how each has behaved.
+namespace nats
+
+priv struct Candidate {
+    server: Server,
+    /// Failed attempts since the last success.
+    failures: u64,
+    /// The last attempt was refused because of the credentials.
+    refused: bool,
+    /// Learned from another server, not configured.
+    discovered: bool,
+}
+
+/// Servers in the order to try them. The last one is the one tried most recently.
+priv struct Pool { list: Vec<Candidate> }
+
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(8) catch { _ => fail Error.Io("no random bytes available") }
+    let n: u64 = 0
+    for b in raw { n = (n << 8) | b.to_u64() }
+    n
+}
+
+priv fn new_pool(config: Config) -> Pool needs { std.sys.Random } fails { Error } {
+    let list = [Candidate { server: s.clone(), failures: 0, refused: false, discovered: false } for s in config.servers]
+    if config.shuffle_servers {
+        for i in 1..list.len() {
+            let j = random_u64()? % (list.len() - i + 1) + i - 1
+            let picked = list[j].clone()
+            list[j] = list[i - 1].clone()
+            list[i - 1] = move picked
+        }
+    }
+    Pool { list }
+}
+
+/// The server to try now, which moves to the end of the line.
+priv fn pool_next(mut p: Pool) -> Server {
+    let first = p.list[0].clone()
+    p.list = p.list.slice(1, p.list.len())
+    let server = first.server.clone()
+    p.list.push(move first)
+    server
+}
+
+/// Records that the server from [[pool_next]] let us in.
+priv fn pool_accepted(mut p: Pool) {
+    let last = p.list.len() - 1
+    p.list[last].failures = 0
+    p.list[last].refused = false
+}
+
+/// Records a failure of the server from [[pool_next]]. Returns false when it is time to give up: no
+/// servers are left, or this one has refused the credentials twice in a row.
+priv fn pool_failed(mut p: Pool, err: Error, max: Option<u64>) -> bool {
+    let last = p.list.len() - 1
+    let auth = err is .Auth(_)
+    if auth && p.list[last].refused { return false }
+    p.list[last].refused = auth
+    p.list[last].failures += 1
+    if max is .Some(n) && p.list[last].failures >= n { let _ = p.list.pop() ?? return false }
+    p.list.len() > 0
+}
+
+/// Updates the discovered servers to match `addresses`, keeping the one in use.
+priv fn pool_discover(mut p: Pool, addresses: Vec<str>) {
+    // Servers that find no other cluster member send no list.
+    if addresses.len() == 0 { return }
+    let last = p.list.len() - 1
+    let kept: Vec<Candidate> = []
+    for i in 0..p.list.len() {
+        if !p.list[i].discovered || i == last || addresses.contains(p.list[i].server.address()) {
+            kept.push(p.list[i].clone())
+        }
+    }
+    let added: Vec<Candidate> = []
+    for address in addresses {
+        let known = false
+        for c in kept { if c.server.address() == address { known = true } }
+        if known { continue }
+        // An address we can't read is not worth ending the connection for.
+        if (try Server.from_url(address)) is .Ok(server) {
+            added.push(Candidate { server: server.clone(), failures: 0, refused: false, discovered: true })
+        }
+    }
+    for c in kept { added.push(c.clone()) }
+    p.list = added
+}

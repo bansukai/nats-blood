@@ -20,16 +20,22 @@ priv fn received(far: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.Io
 priv fn with_sim(greeting: str, config: Config, body: (Conn, mut Io, std.os.Fd, std.os.Fd) -> () from { body } fails E)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError, E } {
     let (near, far) = std.sim.SimNet.pair()?
-    defer std.sys.Net.close_quiet(move near)
     defer std.sys.Net.close_quiet(move far)
+    let link = Link { fd: move near, server: "sim:1", info: ServerInfo {}, rx: std.bytes.Bytes.new(), rx_pos: 0 }
+    defer drop_link(.Some(move link))
     std.sys.Net.send(far, greeting)?
-    let hello = handshake(near, config, deadline_after(std.time.seconds(1)))?
-    let c = new_conn(config, hello.info, "_INBOX.t.")
+    let hello = handshake(link.fd, config, Server {}, deadline_after(std.time.seconds(1)))?
+    link.info = hello.info
+    link.rx = hello.rx
+    link.rx_pos = hello.rx_pos
+    let c = new_conn(config, "_INBOX.t.")
     defer release_conn(move c)
-    let io = open_io(near, c, hello)?
+    c.state.with { mut st => go_online(mut st, link) }
+    let io = open_io(c)?
     defer { std.sys.Poll.close(mut io.poll) ?? () }
+    start_io(mut io, link, config)?
     receive(mut io, c)?
-    body(c, mut io, near, far)?
+    body(c, mut io, link.fd, far)?
 }
 
 priv fn turn(mut io: Io, near: std.os.Fd, c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
@@ -42,7 +48,7 @@ priv fn refusal(greeting: str) -> Option<Error> needs { std.sys.Net, std.sys.Pol
     defer std.sys.Net.close_quiet(move far)
     std.sys.Net.send(far, greeting)?
     try {
-        let _ = handshake(near, Config {}, deadline_after(std.time.seconds(1)))?
+        let _ = handshake(near, Config {}, Server {}, deadline_after(std.time.seconds(1)))?
         .None
     } catch { err => .Some(err) }
 }
@@ -162,7 +168,7 @@ test "minor server errors become events, others end the connection" {
             let _ = turn(mut io, near, c)?
             assert c.try_next_event() is .Some(.ServerError(_))
             assert c.try_next_event() == .Some(.LameDuck)
-            assert c.is_open()
+            assert c.status() == .Connected
             std.sys.Net.send(far, "-ERR 'Slow Consumer'\r\n")?
             assert (try turn(mut io, near, c)) == .Err(.Server("Slow Consumer"))
         } }?

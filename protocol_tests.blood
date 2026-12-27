@@ -58,7 +58,7 @@ test "headers cannot inject lines" {
 
 test "connect escapes credentials and omits empty ones" {
     let out = std.bytes.Bytes.new()
-    encode_connect(mut out, Config { user: "a\"b", password: "p" })
+    encode_connect(mut out, Config { user: "a\"b", password: "p" }, Server {})
     let s = out.to_str()?
     assert s.starts_with("CONNECT {") && s.ends_with("}\r\n")
     assert s.contains("\"user\":\"a\\\"b\"") && s.contains("\"pass\":\"p\"")
@@ -116,15 +116,28 @@ test "arbitrary bytes never trap the parser" (seed: u64, mut t: std.Tape) {
 }
 
 test "URLs" {
-    let c = Config.from_url("nats://us%40er:p%3Aw@example.com:4333/")?
+    let c = Server.from_url("nats://us%40er:p%3Aw@example.com:4333/")?
     assert c.host == "example.com" && c.port == 4333 && c.user == "us@er" && c.password == "p:w"
-    assert Config.from_url("nats://tok@h")?.token == "tok"
-    let v6 = Config.from_url("nats://[::1]:5")?
+    assert Server.from_url("nats://tok@h")?.token == "tok"
+    let v6 = Server.from_url("nats://[::1]:5")?
     assert v6.host == "::1" && v6.port == 5
-    assert Config.from_url("nats://h")?.port == 4222
-    for s in ["", "h:1", "http://h", "tls://h", "nats://", "nats://h:0", "nats://h:70000", "nats://h/x", "nats://[::1", "nats://a b"] {
+    assert Server.from_url("nats://h")?.port == 4222
+    for s in ["", "http://h", "tls://h", "nats://", "nats://h:0", "nats://h:70000", "nats://h/x", "nats://[::1", "nats://a b"] {
         assert (try Config.from_url(s)) is .Err(_)
     }
     let shown = std.text.show(c)
     assert !shown.contains("p:w") && shown.contains("us@er")
+}
+
+test "only whole unsent publishes are kept" {
+    let q = std.bytes.Bytes.new()
+    let first = "PUB a 5\r\nPUB \n\r\n"
+    q.push_str(first)
+    q.push_str("SUB b 1\r\nPING\r\nHPUB c r 12 14\r\nNATS/1.0\r\n\r\nhi\r\nPONG\r\nPUB d 0\r\n\r\nUNSUB 1\r\n")
+    let kept = "HPUB c r 12 14\r\nNATS/1.0\r\n\r\nhi\r\nPUB d 0\r\n\r\n"
+    for sent in [0u64, 1, first.len()] {
+        let out = std.bytes.Bytes.new()
+        keep_publishes(q, sent, mut out)
+        assert out.to_str()? == if sent == 0 { "$first$kept" } else { kept }
+    }
 }

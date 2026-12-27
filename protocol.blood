@@ -42,12 +42,18 @@ pub fn Msg.header(m: Msg, name: str) -> Option<str> {
 @derive(std.Json, Eq, Show)
 pub struct ServerInfo {
     pub server_id: str = "",
+    /// This connection's number on the server.
+    pub client_id: u64 = 0,
     pub server_name: str = "",
     pub version: str = "",
     pub max_payload: u64 = 1_048_576,
     pub headers: bool = false,
     pub auth_required: bool = false,
     pub tls_required: bool = false,
+    /// Name of the cluster, if there is one.
+    pub cluster: str = "",
+    /// Addresses of other cluster members.
+    pub connect_urls: Vec<str> = [],
     /// The server is about to shut down.
     @std.Json(rename: "ldm") pub lame_duck: bool = false,
 }
@@ -123,12 +129,37 @@ priv fn check_header(h: Header) fails { Error } {
 
 // Encoding
 
-priv fn encode_connect(mut out: std.bytes.Bytes, config: Config) {
+/// Copies the publishes in `queued` that start at or after `sent`, leaving out other commands.
+priv fn keep_publishes(queued: std.bytes.Bytes, sent: u64, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < queued.len() {
+        let line = std.bytes.find_byte(queued, at, queued.len(), '\n') + 1
+        let end = line
+        let first = queued.view_of()[at]
+        if (first == 'P' && queued.view_of()[at + 1] == 'U') || first == 'H' {
+            // The payload size is the last number on the line, before "\r\n".
+            let size: u64 = 0
+            let unit: u64 = 1
+            let i = line - 3
+            while queued.view_of()[i] != ' ' {
+                size += (queued.view_of()[i] - '0').to_u64() * unit
+                unit *= 10
+                i -= 1
+            }
+            end = line + size + 2
+            if at >= sent { out.push_bytes(queued.view_of()[at..end]) }
+        }
+        at = end
+    }
+}
+
+priv fn encode_connect(mut out: std.bytes.Bytes, config: Config, server: Server) {
+    let own = server.user.len() > 0 || server.token.len() > 0
     out.push_str("CONNECT ")
     out.push_str(std.json.encode(ConnectOptions {
-        user: config.user.clone(),
-        pass: config.password.clone(),
-        auth_token: config.token.clone(),
+        user: if own { server.user.clone() } else { config.user.clone() },
+        pass: if own { server.password.clone() } else { config.password.clone() },
+        auth_token: if own { server.token.clone() } else { config.token.clone() },
         name: config.name.clone(),
         echo: config.echo,
     }))

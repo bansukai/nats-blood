@@ -1,0 +1,35 @@
+/// Shows a connection surviving a server restart: requests its own service once per 100 ms and
+/// prints connection events. `blood run examples.reconnect.main -- URLS SECONDS`.
+namespace examples.reconnect
+
+priv fn work(conn: nats.Conn, seconds: u64) -> str needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let sub = conn.subscribe("tick")?
+    defer conn.unsubscribe(move sub)
+    let sent: u64 = 0
+    let got: u64 = 0
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000
+    while std.sys.Clock.now() < end {
+        conn.publish("tick", "$sent")?
+        sent += 1
+        if (try sub.next_timeout(std.time.millis(100))) is .Ok(_) { got += 1 }
+        std.sys.Clock.sleep(std.time.millis(20))
+        while conn.try_next_event() is .Some(event) { std.sys.Stdio.eprintln("$event") }
+    }
+    while (try sub.next_timeout(std.time.millis(200))) is .Ok(_) { got += 1 }
+    "sent $sent, received $got, reconnected ${conn.stats().reconnects} times, now on ${conn.server()}"
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { nats.Error, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: reconnect URLS SECONDS")
+        return 2
+    }
+    let config = nats.Config { reconnect_wait: std.time.millis(200), ..nats.Config.from_url(args[0])? }
+    let seconds = std.num.parse_u64(args[1])?
+    let done: Result<Result<str, nats.Error>, nats.Error> = provide { std.tasks.PoolTasks } {
+        try nats.connect(config) { conn => try work(conn, seconds) }
+    }
+    std.sys.Stdio.eprintln((done?)?)
+    0
+}
