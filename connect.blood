@@ -173,6 +173,7 @@ priv fn new_conn(config: Config, inbox: str, secret: [u8; 32]) -> Conn {
             inbox_ready: false,
             asked: 0,
             told: 0,
+            answers: 0,
             denied: [],
             inboxes: 0,
             secret,

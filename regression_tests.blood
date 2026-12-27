@@ -1028,3 +1028,24 @@ test "unread answers to WebSocket PINGs don't pile up" {
     open_frames(mut w, mut into)?
     assert w.raw_out.len() == 8
 }
+
+test "unread answers to PINGs don't pile up" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let _ = received(far)?
+            c.publish("a", "x")?
+            let queued = c.state.with { mut st => {
+                for _ in 0..20_000 { let _ = handle(mut st, c.events, .Ping) }
+                st.tx.len()
+            } }
+            assert queued < 10_000
+            let _ = turn(mut io, mut near, c)?
+            // What was queued before is still sent, and the next PING gets an answer again.
+            let first = received(far)?
+            assert first.starts_with("PUB a 1\r\nx\r\nPONG\r\n")
+            std.sys.Net.send(far, "PING\r\n")?
+            for _ in 0..3 { let _ = turn(mut io, mut near, c)? }
+            assert received(far)? == "PONG\r\n"
+        } }?
+    }
+}
