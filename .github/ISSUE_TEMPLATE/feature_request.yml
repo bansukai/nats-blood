@@ -1,0 +1,26 @@
+name: Feature request
+description: Something is missing or could be easier
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: The task behind it, and how you work around it today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could look
+      description: A sketch of the API, if you have one.
+      render: rust
+    validations:
+      required: false
+  - type: input
+    id: other
+    attributes:
+      label: How other clients do it
+      description: For example a link to the function in nats.go
+    validations:
+      required: false

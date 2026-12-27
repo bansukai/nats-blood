@@ -187,6 +187,11 @@ With `-js` after `nats:2.15`, the server also suits `examples.jetstream.main`,
 
 It also takes `--ca FILE`, `--creds FILE`, `--nkey FILE`, `--tls-first` and `--web-compress`.
 
+## Contributing
+
+Help is welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report vulnerabilities in private, as
+[SECURITY.md](SECURITY.md) describes.
+
 ## License
 
 [Apache License 2.0](LICENSE). Copyright 2026 Rei Roldan. This is an independent client, not an
