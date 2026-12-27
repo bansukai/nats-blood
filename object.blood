@@ -58,6 +58,8 @@ pub struct ObjectInfo {
     pub link: Option<ObjectLink>,
     /// The other name in a rename, which has the same data if the rename was interrupted.
     priv twin: str = "",
+    /// Where the description is stored. Changing it only succeeds if it is still the newest.
+    priv seq: u64 = 0,
 }
 
 // JSON, in the form other NATS clients use.
@@ -183,7 +185,7 @@ pub fn JetStream.delete_object_store(js: JetStream, bucket: str) fails { Error }
 }
 
 pub fn JetStream.object_store_names(js: JetStream) -> Vec<str> fails { Error } {
-    [name[4..].clone() for name in js.stream_names("$$O.*.C.>")? if name.starts_with("OBJ_")]
+    [after_prefix(name, "OBJ_") for name in js.stream_names("$$O.*.C.>")? if name.starts_with("OBJ_")]
 }
 
 pub struct ObjectStoreStatus {
@@ -198,7 +200,7 @@ pub struct ObjectStoreStatus {
 
 priv fn object_status(move info: StreamInfo) -> ObjectStoreStatus {
     ObjectStoreStatus {
-        bucket: info.config.name[4..].clone(),
+        bucket: after_prefix(info.config.name, "OBJ_"),
         description: info.config.description.clone(),
         bytes: info.state.bytes,
         ttl: info.config.max_age,
@@ -237,11 +239,18 @@ priv fn unbase64_name(text: str) -> str {
 
 priv fn chunk_subject(bucket: str, id: str) -> str { "$$O.$bucket.C.$id" }
 
-priv fn find_object(js: JetStream, bucket: str, name: str) -> Option<ObjectInfo> fails { Error } {
+/// Without `direct`, the answer is certainly the newest.
+priv fn find_object(js: JetStream, bucket: str, name: str, direct: bool = true) -> Option<ObjectInfo> fails { Error } {
     if name.len() == 0 { fail .Invalid("object name is empty") }
-    match move (try js.get_msg("OBJ_$bucket", .LastOf(meta_subject(bucket, name)), true)) {
+    let got = try js.get_msg("OBJ_$bucket", .LastOf(meta_subject(bucket, name)), direct)
+    // Buckets made with other tools may not allow direct reads.
+    if direct && got is .Err(.NoResponders) { return find_object(js, bucket, name, false)? }
+    match move got {
         .Ok(m) => {
             let info = read_object(m.payload, m.time)?
+            // Copies from other buckets still say where they came from.
+            info.bucket = bucket.clone()
+            info.seq = m.seq
             if find_header(m.headers, TWIN_HEADER) is .Some(twin) { info.twin = unbase64_name(twin) }
             .Some(info)
         }
@@ -252,8 +261,8 @@ priv fn find_object(js: JetStream, bucket: str, name: str) -> Option<ObjectInfo>
     }
 }
 
-priv fn need_object(js: JetStream, bucket: str, name: str) -> ObjectInfo fails { Error } {
-    let .Some(info) = find_object(js, bucket, name)? else { fail no_object() }
+priv fn need_object(js: JetStream, bucket: str, name: str, direct: bool = true) -> ObjectInfo fails { Error } {
+    let .Some(info) = find_object(js, bucket, name, direct)? else { fail no_object() }
     if info.deleted { fail no_object() }
     info
 }
@@ -268,63 +277,95 @@ pub fn ObjectStore.info(s: ObjectStore, name: str, deleted: bool = false) -> Obj
     info
 }
 
-/// Replaces what the store says about an object. Returns when that happened.
-priv fn save_object(js: JetStream, info: ObjectInfo) needs { std.sys.Clock } fails { Error } {
-    let options = StoreOptions { headers: [Header { name: "Nats-Rollup", value: "sub" }] }
+priv const CHANGE_ATTEMPTS: u64 = 50
+
+/// Runs `work`, which reads something and stores a change of it, again if something else came in
+/// between. It is told whether a direct read will do: they may be slightly behind.
+priv fn change(work: (bool) -> Result<(), Error> from { work }) fails { Error } {
+    loop (attempt: u64 = 1) {
+        let .Err(err) = work(attempt == 1) else { return }
+        if !err.is_wrong_sequence() || attempt >= CHANGE_ATTEMPTS { fail err }
+        continue(attempt + 1)
+    }
+}
+
+priv fn seq_of(found: Option<ObjectInfo>) -> u64 { if found is .Some(info) { info.seq } else { 0 } }
+
+/// Replaces what the store says about an object, if that is still the message `after`; zero means
+/// that there is none. Returns the position of the new one.
+priv fn save_object(js: JetStream, info: ObjectInfo, after: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let options = StoreOptions { headers: [Header { name: "Nats-Rollup", value: "sub" }], expected_last_subject_seq: .Some(after) }
     if info.twin.len() > 0 { options.headers.push(Header { name: TWIN_HEADER, value: std.enc.base64_str(info.twin, .Url) }) }
-    let _ = js.publish(meta_subject(info.bucket, info.meta.name), object_json(info), options)?
+    js.publish(meta_subject(info.bucket, info.meta.name), object_json(info), options)?.seq
 }
 
 priv fn purge_chunks(js: JetStream, bucket: str, id: str) fails { Error } {
     let _ = js.purge_stream("OBJ_$bucket", PurgeOptions { subject: chunk_subject(bucket, id) })?
 }
 
-/// Whether an interrupted rename left the data of `info` under another name too.
+/// Whether an unfinished rename left the data of `info` under another name too.
 priv fn has_twin(js: JetStream, info: ObjectInfo) -> bool fails { Error } {
     if info.twin.len() == 0 { return false }
-    let .Some(other) = find_object(js, info.bucket, info.twin)? else { return false }
+    let .Some(other) = find_object(js, info.bucket, info.twin, false)? else { return false }
     !other.deleted && other.id == info.id
 }
 
 /// Deletes an object.
 pub fn ObjectStore.delete(s: ObjectStore, name: str) needs { std.sys.Clock } fails { Error } {
-    let info = s.info(name, true)?
-    let shared = has_twin(s.js, info)?
-    info.deleted = true
-    info.size = 0
-    info.chunks = 0
-    info.digest = ""
-    save_object(s.js, info)?
-    if !shared { purge_chunks(s.js, s.bucket, info.id)? }
+    change() { direct => try {
+        let .Some(info) = find_object(s.js, s.bucket, name, direct)? else { fail no_object() }
+        let shared = has_twin(s.js, info)?
+        info.deleted = true
+        info.size = 0
+        info.chunks = 0
+        info.digest = ""
+        let _ = save_object(s.js, info, info.seq)?
+        if !shared { purge_chunks(s.js, s.bucket, info.id)? }
+    } }?
 }
 
 /// Changes name, description, headers and metadata of an object, not its data. If renaming fails
 /// half way, the object may have both names; calling this again finishes it.
 pub fn ObjectStore.update_meta(s: ObjectStore, name: str, meta: ObjectMeta) needs { std.sys.Clock } fails { Error } {
-    let info = s.info(name)?
-    if meta.name != name {
-        if has_twin(s.js, info)? {
-            if info.twin != meta.name { fail .Invalid("an earlier rename of this object is not finished") }
-        } else {
-            check_free(s, meta.name, false)?
-            // Whoever finds this name after a failure can tell that the data may be shared.
-            info.twin = meta.name.clone()
-            save_object(s.js, info)?
-        }
-        info.twin = name.clone()
-    }
-    let chunk_size = info.meta.chunk_size
-    info.meta = ObjectMeta { chunk_size, name: meta.name.clone(), description: meta.description.clone(), headers: meta.headers.clone(), metadata: meta.metadata.clone() }
-    save_object(s.js, info)?
-    if meta.name != name { let _ = s.js.purge_stream("OBJ_${s.bucket}", PurgeOptions { subject: meta_subject(s.bucket, name) })? }
+    change() { direct => try change_meta(s, name, meta, direct) }?
 }
 
-/// Fails if there is an object with this name.
-priv fn check_free(s: ObjectStore, name: str, links_too: bool) fails { Error } {
-    if find_object(s.js, s.bucket, name)? is .Some(old) {
-        if !old.deleted && !(links_too && old.link.is_some()) { fail .Invalid("there is already an object with this name") }
+priv fn change_meta(s: ObjectStore, name: str, meta: ObjectMeta, direct: bool) needs { std.sys.Clock } fails { Error } {
+    let info = need_object(s.js, s.bucket, name, direct)?
+    let changed = info.clone()
+    changed.meta = ObjectMeta { chunk_size: info.meta.chunk_size, name: meta.name.clone(), description: meta.description.clone(), headers: meta.headers.clone(), metadata: meta.metadata.clone() }
+    if meta.name == name {
+        let _ = save_object(s.js, changed, info.seq)?
+        return
     }
+    let target = find_object(s.js, s.bucket, meta.name, direct)?
+    let begun = false
+    if target is .Some(t) && !t.deleted { begun = t.id == info.id && info.twin == meta.name }
+    let at = info.seq
+    if !begun {
+        if has_twin(s.js, info)? { fail .Invalid("an earlier rename of this object is not finished") }
+        if target is .Some(t) && !t.deleted { fail name_taken() }
+        // Whoever finds this name after a failure can tell that the data may be shared.
+        info.twin = meta.name.clone()
+        at = save_object(s.js, info, info.seq)?
+    }
+    changed.twin = name.clone()
+    let now_at = save_object(s.js, changed, seq_of(target))?
+    // Whoever replaced or deleted the old name before the new one was there took the data along.
+    if seq_of(find_object(s.js, s.bucket, name, false)?) != at {
+        forget_meta(s, meta.name, now_at)?
+        purge_chunks(s.js, s.bucket, info.id)?
+        fail .Api { code: 400, err_code: 10071, description: "the object changed while it was renamed" }
+    }
+    forget_meta(s, name, at)?
 }
+
+/// Removes a description, but not one newer than `seq`.
+priv fn forget_meta(s: ObjectStore, name: str, seq: u64) fails { Error } {
+    let _ = s.js.purge_stream("OBJ_${s.bucket}", PurgeOptions { subject: meta_subject(s.bucket, name), before_seq: std.u64.saturating_add(seq, 1) })?
+}
+
+priv fn name_taken() -> Error { .Invalid("there is already an object with this name") }
 
 /// Adds an object that stands for another one, perhaps in another bucket. Replaces older links.
 pub fn ObjectStore.add_link(s: ObjectStore, name: str, target: ObjectInfo) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
@@ -339,10 +380,13 @@ pub fn ObjectStore.add_bucket_link(s: ObjectStore, name: str, target: ObjectStor
 }
 
 priv fn save_link(s: ObjectStore, name: str, link: ObjectLink) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
-    check_free(s, name, true)?
     let info = new_object(s, ObjectMeta { name: name.clone() })
     info.link = .Some(link.clone())
-    save_object(s.js, info)?
+    change() { direct => try {
+        let old = find_object(s.js, s.bucket, name, direct)?
+        if old is .Some(o) && !o.deleted && o.link is .None { fail name_taken() }
+        info.seq = save_object(s.js, info, seq_of(old))?
+    } }?
     info
 }
 
@@ -366,8 +410,6 @@ priv fn new_object(s: ObjectStore, meta: ObjectMeta) -> ObjectInfo needs { std.s
 pub struct Upload {
     priv js: view JetStream,
     priv info: ObjectInfo,
-    /// The object this replaces.
-    priv old: Option<ObjectInfo>,
     priv hash: std.crypto.Sha256,
     priv part: std.bytes.Bytes,
     priv pending: Vec<PendingRequest>,
@@ -376,8 +418,8 @@ pub struct Upload {
 /// Begins to write an object. It appears, or replaces an older one, only when finished.
 pub fn ObjectStore.start_put(s: ObjectStore, meta: ObjectMeta) -> Upload from { s } needs { std.sys.Clock } fails { Error } {
     if meta.chunk_size == 0 { fail .Invalid("chunk_size must be at least 1") }
-    let old = find_object(s.js, s.bucket, meta.name)?
-    Upload { js: s.js, info: new_object(s, meta), old, hash: std.crypto.Sha256.new(), part: std.bytes.Bytes.new(), pending: [] }
+    if meta.name.len() == 0 { fail .Invalid("object name is empty") }
+    Upload { js: s.js, info: new_object(s, meta), hash: std.crypto.Sha256.new(), part: std.bytes.Bytes.new(), pending: [] }
 }
 
 /// Adds data. If this fails, abort the upload.
@@ -409,7 +451,13 @@ pub fn Upload.finish(move u: Upload) -> ObjectInfo needs { std.sys.Clock } fails
         u.abort()
         fail err
     }
-    if (try save_object(u.js, u.info)) is .Err(err) {
+    // What this replaces may have changed since the upload began, so look now.
+    let old: Option<ObjectInfo> = .None
+    let saved = try change() { direct => try {
+        old = find_object(u.js, u.info.bucket, u.info.meta.name, direct)?
+        u.info.seq = save_object(u.js, u.info, seq_of(old))?
+    } }
+    if saved is .Err(err) {
         if was_refused(err) {
             u.abort()
             fail err.clone()
@@ -421,7 +469,7 @@ pub fn Upload.finish(move u: Upload) -> ObjectInfo needs { std.sys.Clock } fails
             fail err.clone()
         }
     }
-    let Upload { js, info, old, pending, .. } = move u
+    let Upload { js, info, pending, .. } = move u
     js.abandon_publishes(move pending)
     if (try drop_old_data(js, old)) is .Err(_) { return info }
     info
@@ -620,6 +668,7 @@ pub enum ObjectUpdate {
 /// Follows the changes in a bucket. Finish with [[ObjectWatcher.stop]].
 pub struct ObjectWatcher {
     priv reader: Ordered,
+    priv bucket: str,
     priv ignore_deletes: bool,
     priv start: Start,
 }
@@ -642,7 +691,7 @@ pub fn ObjectStore.watch(s: ObjectStore, options: ObjectWatchOptions = ObjectWat
     } else {
         .Reading
     }
-    ObjectWatcher { reader: move reader, ignore_deletes: options.ignore_deletes, start }
+    ObjectWatcher { reader: move reader, bucket: s.bucket.clone(), ignore_deletes: options.ignore_deletes, start }
 }
 
 /// Stops watching.
@@ -651,7 +700,7 @@ pub fn ObjectWatcher.stop(move w: ObjectWatcher) {
     reader.stop()
 }
 
-/// Waits for the next change.
+/// Waits for the next change. If the bucket is deleted, this waits for it to come back.
 pub fn ObjectWatcher.next(mut w: ObjectWatcher) -> ObjectUpdate needs { std.sys.Clock } fails { Error } { object_until(mut w, std.u64.MAX)? }
 
 /// Like [[ObjectWatcher.next]], but fails with `Timeout` if nothing happens in time.
@@ -665,10 +714,16 @@ priv fn object_until(mut w: ObjectWatcher, deadline: u64) -> ObjectUpdate needs 
             w.start = .Done
             return .CaughtUp
         }
-        let m = ordered_until(mut w.reader, deadline)?
+        let next: Option<Msg> = if w.start == .Reading { next_initial(mut w.reader, deadline)? } else { .Some(ordered_until(mut w.reader, deadline)?) }
+        let .Some(m) = next else {
+            w.start = .Announce
+            continue
+        }
         let at = m.info()?
         if w.start == .Reading && at.pending == 0 { w.start = .Announce }
         let info = read_object(m.payload, at.time)?
+        info.bucket = w.bucket.clone()
+        info.seq = at.stream_seq
         if !(w.ignore_deletes && info.deleted) { return .Changed(info) }
     }
 }

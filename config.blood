@@ -18,10 +18,11 @@ pub struct Server {
     pub path: str = "",
 }
 
-/// How to encrypt. TLS is used if `required` is set, the URL is `tls://`, or the server insists.
+/// How to encrypt. TLS is used if `required` or `roots` is set, the URL is `tls://`, or the server
+/// insists.
 pub struct TlsConfig {
     pub required: bool = false,
-    /// Trusted certificates in PEM format; empty for the system's own.
+    /// Trusted certificates in PEM format; empty for the system's own. Setting this requires TLS.
     pub roots: str = "",
     /// Start with TLS instead of upgrading after the server's greeting. The server must expect it.
     pub handshake_first: bool = false,
@@ -59,7 +60,8 @@ pub struct Config {
     pub retry_first_connect: bool = false,
     /// Try servers in random order, to spread clients over a cluster.
     pub shuffle_servers: bool = true,
-    /// Also use cluster members that the server tells us about.
+    /// Also use cluster members that the server tells us about. With a connection that switches to
+    /// TLS after the greeting, that needs NATS 2.12 or newer.
     pub discover_servers: bool = true,
     /// Limit for queued data, where one message always fits. Publishing and requests wait for room
     /// while connected and fail while not.

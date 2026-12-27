@@ -87,7 +87,7 @@ priv fn check_key(key: str, wildcards: bool) fails { Error } {
 priv fn bucket_source(s: StreamSource, bucket: str, transform: bool) -> StreamSource {
     let out = s.clone()
     if out.transforms.len() > 0 { return out }
-    let name: str = if s.name.starts_with("KV_") { s.name[3..].clone() } else { s.name.clone() }
+    let name = after_prefix(s.name, "KV_")
     out.name = "KV_$name"
     if transform && (s.api_prefix.len() == 0 || name != bucket) {
         out.transforms = [SubjectTransform { source: "$$KV.$name.>", destination: "$$KV.$bucket.>" }]
@@ -132,13 +132,13 @@ priv fn kv_stream(c: KeyValueConfig) -> StreamConfig fails { Error } {
 
 priv fn open_bucket(js: JetStream, info: StreamInfo) -> KeyValue from { js } {
     let c = info.config
-    let bucket = c.name[3..].clone()
+    let bucket = after_prefix(c.name, "KV_")
     let prefix = "$$KV.$bucket."
     // Behind another domain or account, writes have to go through its prefix too.
     let write_prefix: str = if js.prefix == "$$JS.API" { prefix.clone() } else { "${js.prefix}.$prefix" }
     if c.mirror is .Some(m) && m.name.starts_with("KV_") {
         // Copied messages keep the subject they had in the original bucket.
-        prefix = "$$KV.${m.name[3..]}."
+        prefix = "$$KV.${after_prefix(m.name, "KV_")}."
         write_prefix = if m.api_prefix.len() > 0 {
             "${m.api_prefix}.$prefix"
         } else if js.prefix == "$$JS.API" {
@@ -187,7 +187,7 @@ pub fn JetStream.delete_key_value(js: JetStream, bucket: str) fails { Error } {
 }
 
 pub fn JetStream.key_value_names(js: JetStream) -> Vec<str> fails { Error } {
-    [name[3..].clone() for name in js.stream_names("$$KV.*.>")? if name.starts_with("KV_")]
+    [after_prefix(name, "KV_") for name in js.stream_names("$$KV.*.>")? if name.starts_with("KV_")]
 }
 
 pub struct KeyValueStatus {
@@ -204,7 +204,7 @@ pub struct KeyValueStatus {
 
 priv fn kv_status(move info: StreamInfo) -> KeyValueStatus {
     KeyValueStatus {
-        bucket: info.config.name[3..].clone(),
+        bucket: after_prefix(info.config.name, "KV_"),
         values: info.state.msgs,
         bytes: info.state.bytes,
         history: std.num.max<i64>(info.config.max_msgs_per_subject, 0).to_u64(),
@@ -280,7 +280,7 @@ priv fn kv_store(kv: KeyValue, key: str, value: [u8], options: StoreOptions) -> 
 
 /// Sets a key only if it has no value yet. If it has one, this fails with an error for which
 /// [[Error.is_wrong_sequence]] is true. With `ttl`, the key expires after that time, which needs
-/// `KeyValueConfig.limit_marker_ttl` and can't be shorter than that.
+/// `KeyValueConfig.limit_marker_ttl`.
 pub fn KeyValue.create(kv: KeyValue, key: str, value: [u8], ttl: Option<std.time.Duration> = .None) -> u64 needs { std.sys.Clock } fails { Error } {
     match move (try kv_store(kv, key, value, StoreOptions { expected_last_subject_seq: .Some(0), ttl })) {
         .Ok(revision) => revision,
@@ -330,7 +330,7 @@ pub fn KeyValue.purge_deletes(kv: KeyValue, keep: std.time.Duration = std.time.s
     for e in snapshot(kv, [], WatchOptions {})? {
         if e.op == .Put { continue }
         // Purging stops before a position, so anything written since is safe.
-        let before = if e.created.ns <= limit { e.revision + 1 } else { e.revision }
+        let before = if e.created.ns <= limit { std.u64.saturating_add(e.revision, 1) } else { e.revision }
         // Position 1 has nothing before it, and to older servers it means no limit.
         if before > 1 { let _ = kv.js.purge_stream(kv.stream, PurgeOptions { subject: "${kv.prefix}${e.key}", before_seq: before })? }
     }
@@ -402,7 +402,7 @@ pub fn Watcher.stop(move w: Watcher) {
     reader.stop()
 }
 
-/// Waits for the next change.
+/// Waits for the next change. If the bucket is deleted, this waits for it to come back.
 pub fn Watcher.next(mut w: Watcher) -> Update needs { std.sys.Clock } fails { Error } { watch_until(mut w, std.u64.MAX)? }
 
 /// Like [[Watcher.next]], but fails with `Timeout` if nothing happens in time.
@@ -416,7 +416,11 @@ priv fn watch_until(mut w: Watcher, deadline: u64) -> Update needs { std.sys.Clo
             w.start = .Done
             return .CaughtUp
         }
-        let m = ordered_until(mut w.reader, deadline)?
+        let next: Option<Msg> = if w.start == .Reading { next_initial(mut w.reader, deadline)? } else { .Some(ordered_until(mut w.reader, deadline)?) }
+        let .Some(m) = next else {
+            w.start = .Announce
+            continue
+        }
         let info = m.info()?
         w.received += 1
         if w.start == .Reading && (info.pending == 0 || w.received >= w.reader.initial_pending()) { w.start = .Announce }

@@ -6,7 +6,7 @@ priv const WEB_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 priv const NO_TAKEOVER: str = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
 /// Longest answer to the upgrade request, and largest message, that we accept.
 priv const MAX_UPGRADE_ANSWER: u64 = 16_384
-priv const MAX_WEB_MESSAGE: u64 = 67_108_864
+priv const MAX_WEB_MESSAGE: u64 = MAX_MESSAGE + MAX_LINE
 /// Smaller pieces are not worth compressing.
 priv const MIN_SQUEEZE: u64 = 64
 

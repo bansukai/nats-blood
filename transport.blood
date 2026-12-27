@@ -38,6 +38,13 @@ priv fn parse_ip(s: str) -> Option<std.sys.IpAddr> {
     try { .Some(std.sys.IpAddr.parse(s)?) } catch { std.Malformed { .. } => .None }
 }
 
+/// When to give up on the first of `count` addresses, so that every one gets its share of the time.
+priv fn share_of(deadline: u64, count: u64) -> u64 needs { std.sys.Clock } {
+    if deadline == std.u64.MAX || count < 2 { return deadline }
+    let now = std.sys.Clock.now()
+    now + std.u64.saturating_sub(deadline, now) / count
+}
+
 /// Tries each address of `host` in turn.
 priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
     if parse_ip(host) is .Some(ip) { return dial_ip(ip, port, deadline)? }
@@ -45,7 +52,7 @@ priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.N
     let last: Error = Error.Io("host has no usable address")
     for i in 0..addrs.len() {
         let .Some(ip) = parse_ip(addrs[i]) else { continue }
-        let dialed: Option<std.os.Fd> = try { .Some(dial_ip(ip, port, deadline)?) } catch {
+        let dialed: Option<std.os.Fd> = try { .Some(dial_ip(ip, port, share_of(deadline, addrs.len() - i))?) } catch {
             err => {
                 last = err
                 .None

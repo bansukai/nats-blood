@@ -297,3 +297,225 @@ test "a renamed object remembers its other name" {
     for name in ["plain", "é ?/>\n"] { assert unbase64_name(std.enc.base64_str(name, .Url)) == name }
     assert unbase64_name("!") == ""
 }
+
+// Hostile peers
+
+test "requests can only be answered by whoever got them" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let one = c.start_request("a", "")?
+            let started = try c.start_request("a", "")
+            let _ = try turn(mut io, mut near, c)
+            let sent = received(far) ?? ""
+            let inboxes = [line.split(" ")[2].clone() for line in sent.lines() if line.starts_with("PUB a ")]
+            assert inboxes.len() == 2 && c.new_inbox() != c.new_inbox()
+            // Knowing the first, someone tries the number of the second with what they have seen.
+            let seen = inboxes[0].split("_")
+            let number = inboxes[1].split(".")[2].split("_")[0].clone()
+            let guess = "_INBOX.t.${number}_${seen[seen.len() - 1]}"
+            assert guess != inboxes[1]
+            for to in [guess, "_INBOX.t.$number", "_INBOX.t.${number}_"] { std.sys.Net.send(far, "MSG $to 0 4\r\nfake\r\n") ?? () }
+            std.sys.Net.send(far, "MSG ${inboxes[1]} 0 4\r\nreal\r\n") ?? ()
+            let _ = try turn(mut io, mut near, c)
+            c.abandon_request(move one)
+            let two = move started?
+            assert c.finish_request(move two, std.time.millis(1))?.text()? == "real"
+        } }?
+    }
+}
+
+test "headers count as unread bytes" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 40 })?
+            let block = "NATS/1.0\r\nk: 0123456789\r\n\r\n"
+            for _ in 0..3 { std.sys.Net.send(far, "HMSG a ${sid_of(sub.key)} ${block.len()} ${block.len()}\r\n$block\r\n") ?? () }
+            let _ = try turn(mut io, mut near, c)
+            assert sub.len() == 1 && sub.dropped() == 2
+            // Reading makes room again.
+            assert sub.try_next() is .Some(_)
+            std.sys.Net.send(far, "HMSG a ${sid_of(sub.key)} ${block.len()} ${block.len()}\r\n$block\r\n") ?? ()
+            let _ = try turn(mut io, mut near, c)
+            assert sub.len() == 1 && sub.dropped() == 2
+            c.unsubscribe(move sub)
+        } }?
+    }
+}
+
+test "absurd values from a server do not crash" {
+    provide { SimNet } {
+        assert quiet_limit(std.time.Duration { ns: std.i64.MAX }) > std.sys.Clock.now()
+        with_sim(HELLO, Config {}) { c, mut _io, _near, _far => {
+            let js = c.jetstream()
+            for name in ["", "K", "KV_", "é"] {
+                let info = read_stream_info(parse_json("{\"config\":{\"name\":\"$name\"},\"state\":{}}")?.root())?
+                assert open_bucket(js, info).bucket() == after_prefix(name, "KV_")
+                assert object_status(move info).bucket == name
+            }
+        } }?
+    }
+    assert after_prefix("KV_a", "KV_") == "a"
+}
+
+test "trusted certificates mean that TLS is wanted" {
+    provide { SimNet } {
+        let (near, far) = std.sim.SimNet.pair()?
+        let w = new_wire(move near)
+        defer close_wire(move w)
+        defer std.sys.Net.close_quiet(move far)
+        std.sys.Net.send(far, HELLO)?
+        let config = Config { user: "u", password: "secret", tls: TlsConfig { roots: "x" } }
+        assert (try handshake(mut w, config, Server {}, deadline_after(std.time.seconds(1)))) is .Err(.Tls(_))
+        assert received(far)? == ""
+    }
+}
+
+// Logging in
+
+priv fn login_line(config: Config, server: Server) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, std.sys.IoError, std.Malformed } {
+    let (near, far) = std.sim.SimNet.pair()?
+    let w = new_wire(move near)
+    defer close_wire(move w)
+    defer std.sys.Net.close_quiet(move far)
+    std.sys.Net.send(far, HELLO)?
+    let _ = handshake(mut w, config, server, deadline_after(std.time.seconds(1)))?
+    received(far)?
+}
+
+test "creds do not get in the way of servers that need none" {
+    provide { SimNet } {
+        // HELLO has no challenge to sign.
+        let bare = Creds.from_seed(SEED)?
+        let line = login_line(Config { creds: .Some(bare.clone()) }, Server { user: "u", password: "p" })?
+        assert line.contains("\"user\":\"u\"") && !line.contains("nkey")
+        let refused = try {
+            let _ = login_line(Config { creds: .Some(bare) }, Server {})?
+            false
+        } catch {
+            Error.Unsupported(_) => true,
+            err => fail err,
+        }
+        assert refused
+        let file = "-----BEGIN NATS USER JWT-----\nabc.def.ghi\n------END NATS USER JWT------\n-----BEGIN USER NKEY SEED-----\n$SEED\n------END USER NKEY SEED------\n"
+        assert login_line(Config { creds: .Some(Creds.parse(file)?) }, Server {})?.contains("\"jwt\":\"abc.def.ghi\"")
+    }
+}
+
+// Waiting
+
+test "a request keeps to its time limit when the queue is full" {
+    provide { SimNet } {
+        with_sim(HELLO, Config { max_queued_bytes: 10 }) { c, mut _io, _near, _far => {
+            c.publish("a", "0123456789")?
+            assert (try c.request("b", "", std.time.millis(30))) is .Err(.Timeout(_))
+            let sub = c.subscribe("c")?
+            assert (try c.drain_subscription(sub, std.time.millis(30))) is .Err(.Timeout(_))
+            assert sub.next() is .None
+            c.unsubscribe(move sub)
+            assert (try c.drain(std.time.millis(30))) is .Err(.Timeout(_))
+        } }?
+    }
+}
+
+test "a flush after a lost connection is not ended by an earlier one" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut _near, _far => {
+            let old = std.sync.Channel.new<()>(1)
+            let new = std.sync.Channel.new<()>(1)
+            let first = c.state.with { mut st => st.waiters.insert(Waiter { target: 1, sink: old.sink() }) }
+            go_offline(mut io, c, .Disconnected)
+            assert old.recv_timeout(0) is .Err(.Closed)
+            let second = c.state.with { mut st => st.waiters.insert(Waiter { target: 1, sink: new.sink() }) }
+            assert first.raw() != second.raw()
+            std.sync.Channel.release(move old)
+            std.sync.Channel.release(move new)
+        } }?
+    }
+}
+
+test "closing waits without spinning" {
+    provide { SimNet } {
+        with_sim(HELLO, Config { ping_interval: std.time.seconds(10), close_timeout: std.time.seconds(5) }) { c, mut io, mut near, _far => {
+            std.sys.Clock.sleep(std.time.seconds(8))
+            c.state.with { mut st => st.stopping = true }
+            let turns: u64 = 0
+            while turns < 1_000 && io_turn(mut io, mut near, c, .None)? { turns += 1 }
+            assert turns < 20
+        } }?
+    }
+}
+
+test "a block does not wait for a server that never answers" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        // With a full queue, this ignores new connections.
+        let dead = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move dead)
+        let port = std.sys.Net.local_port(dead)?
+        let one = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move two)
+        let quiet = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move quiet)
+        for queued in [false, true] {
+            let config = Config {
+                servers: [Server { port: 1 }, Server { port }], shuffle_servers: false, retry_first_connect: true,
+                connect_timeout: std.time.seconds(4), close_timeout: std.time.millis(100), reconnect_wait: std.time.millis(10),
+            }
+            let ended = connect(config) { c => {
+                let _ = quiet.recv_timeout(300_000_000)
+                if queued { c.publish("a", "x") ?? () }
+                std.sys.Clock.now()
+            } }?
+            assert std.sys.Clock.now() - ended < 1_500_000_000
+        }
+    }
+}
+
+test "every address of a host gets a share of the time" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let dead = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.2", 0)?, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move dead)
+        let port = std.sys.Net.local_port(dead)?
+        let good = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.3", port)?, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move good)
+        let one = std.sys.Net.connect(std.sys.SocketAddr.parse_ip("127.0.0.2", port)?, .None)?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.connect(std.sys.SocketAddr.parse_ip("127.0.0.2", port)?, .None)?
+        defer std.sys.Net.close_quiet(move two)
+        std.sys.DnsTable.set("two.test", ["127.0.0.2", "127.0.0.3"])
+        std.sys.Net.close_quiet(dial("two.test", port, deadline_after(std.time.seconds(1)))?)
+    }
+}
+
+test "discovered servers are mixed, except for the one in use" {
+    provide { std.sys.Random.Live } {
+        let orders: Set<str> = Set.new()
+        for _ in 0..20 {
+            let p = new_pool(Config { servers: [Server { host: "h" }] })?
+            pool_discover(mut p, ["a:1", "b:1", "c:1", "d:1"])
+            pool_shuffle(mut p)?
+            let names = [c.server.host.clone() for c in p.list]
+            assert names[4] == "h"
+            let _ = orders.insert(std.text.join(names, ""))
+            names.sort()
+            assert names == ["a", "b", "c", "d", "h"]
+        }
+        assert orders.len() > 1
+    }
+}
+
+test "a WebSocket takes the largest message with its control line" {
+    let w = new_web(ZEROS, false)
+    for (size, fits) in [(MAX_MESSAGE + 100, true), (MAX_MESSAGE + MAX_LINE + 1, false)] {
+        let head = std.bytes.Bytes.new()
+        head.push_byte(0x82)
+        head.push_byte(127)
+        head.push_u64_be(size)
+        w.raw_in.clear()
+        w.raw_in.push_bytes(head)
+        let into = std.bytes.Bytes.new()
+        let taken = (try open_frames(mut w, mut into)).is_ok()
+        assert taken == fits
+    }
+}

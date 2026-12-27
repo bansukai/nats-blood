@@ -27,6 +27,8 @@ pub struct Msg {
     pub description: str,
     pub payload: Vec<u8>,
     priv sid: u64,
+    /// Bytes of headers and payload as they were sent.
+    priv size: u64 = 0,
 }
 
 /// The payload as text.
@@ -163,10 +165,13 @@ priv fn keep_publishes(queued: std.bytes.Bytes, sent: u64, mut out: std.bytes.By
     }
 }
 
+/// Whether a server has a login of its own, which replaces the one in [[Config]].
+priv fn has_login(server: Server) -> bool { server.user.len() > 0 || server.token.len() > 0 }
+
 /// `sig` answers the server's challenge if `config` has an NKEY.
 priv fn encode_connect(mut out: std.bytes.Bytes, config: Config, server: Server, encrypted: bool, sig: str) fails { Error } {
     let options = ConnectOptions { tls_required: encrypted, name: config.name.clone(), echo: config.echo }
-    if server.user.len() > 0 || server.token.len() > 0 {
+    if has_login(server) {
         options.user = server.user.clone()
         options.pass = server.password.clone()
         options.auth_token = server.token.clone()
@@ -342,6 +347,7 @@ priv fn parse_message(buf: [u8], line: [u8], w: Vec<(u64, u64)>, body: u64, has_
         description,
         payload: buf[body + head..end].to_vec(),
         sid: number_of(line[w[2].0..w[2].1])?,
+        size,
     }
     .Some((.Message(move msg), end + 2))
 }

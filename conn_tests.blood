@@ -28,7 +28,7 @@ priv fn with_sim(greeting: str, config: Config, body: (Conn, mut Io, mut Wire, s
     link.info = hello.info
     link.rx = hello.rx
     link.rx_pos = hello.rx_pos
-    let c = new_conn(config, "_INBOX.t.")
+    let c = new_conn(config, "_INBOX.t.", [7; 32])
     defer release_conn(move c)
     c.state.with { mut st => go_online(mut st, link) }
     let io = open_io(c)?

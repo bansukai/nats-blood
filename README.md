@@ -58,8 +58,8 @@ automatically.
 ## Encryption and login
 
 A `tls://` URL, `TlsConfig.required` or a server that insists turns on TLS, checked against the
-system's trusted certificates or the ones you give in `TlsConfig.roots`. For NKEY and JWT logins,
-read the file and pass its text on:
+system's trusted certificates or the ones you give in `TlsConfig.roots`, which also requires TLS. For
+NKEY and JWT logins, read the file and pass its text on:
 
 ```rust
 let config = nats.Config.from_url("tls://nats.example.com")?
@@ -69,6 +69,8 @@ config.creds = .Some(nats.Creds.parse(std.sys.Fs.read_text("user.creds")?)?)
 When a JWT is about to expire, `conn.set_creds` replaces it for the next login.
 
 - **Blood's TLS has not been audited.** Its authors say not to rely on it in production yet.
+- If a connection switches to TLS after the server's greeting, other cluster members are only found
+  with NATS 2.12 or newer: the list in the greeting could be forged.
 - TLS 1.3 only, and no client certificates: Blood supports neither TLS 1.2 nor the latter.
 - Without TLS, passwords and tokens are sent as plain text. NKEY secrets never leave the program.
 
@@ -137,7 +139,7 @@ let data = files.get("report")?
   delivers what is there, then `Update.CaughtUp`, then every change.
 - **Objects** can have any size. `start_put` and `open` handle them piece by piece, and reading
   checks the data against its hash. There are links, descriptions, `list`, `watch` and `seal`.
-- **Lifetimes of single keys** need `limit_marker_ttl` on the bucket, and can't be shorter than it.
+- **Lifetimes of single keys** need `limit_marker_ttl` on the bucket.
 
 Both use the same format as other NATS clients.
 

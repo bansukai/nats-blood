@@ -85,14 +85,18 @@ priv fn is_final(err: Error) -> bool {
 }
 
 /// Serves one connection. Succeeds when a stopping connection is finished.
-priv fn run_link(mut io: Io, mut link: Link, c: Conn, config: Config, mut pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn run_link(mut io: Io, mut link: Link, c: Conn, config: Config, mut pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     start_io(mut io, link, config)?
     defer { std.sys.Poll.deregister_fd(mut io.poll, link.wire.fd.borrow()) ?? () }
     receive(mut io, c)?
     loop {
         if io.new_info {
             io.new_info = false
-            if config.discover_servers { pool_discover(mut pool, c.server_info().connect_urls) }
+            if config.discover_servers {
+                pool_discover(mut pool, c.server_info().connect_urls)
+                // Otherwise every client of a server would move on to the same one.
+                if config.shuffle_servers { pool_shuffle(mut pool)? }
+            }
         }
         if !io_turn(mut io, mut link.wire, c, .None)? { return }
     }
@@ -125,7 +129,10 @@ priv fn go_offline(mut io: Io, c: Conn, reason: Error) {
         st.online = false
         st.pings = 0
         st.pongs = 0
-        std.mem.replace(mut st.waiters, std.SlotMap.new<Waiter>()).into_values().drain_with(fail_waiter)
+        // A new map would hand out the same keys again, to be removed by whoever had them before.
+        for key in [k for k in st.waiters.keys_view()] {
+            if st.waiters.remove(key) is .Some(w) { fail_waiter(move w) }
+        }
         if st.draining { end_routes(mut st) }
     } }
     let _ = c.events.try_send(.Disconnected(reason.clone()))
@@ -271,7 +278,8 @@ priv fn io_turn(mut io: Io, mut w: Wire, c: Conn, max_wait: Option<u64>) -> bool
         }
     }
     watch_write(mut io, w.fd, !sent_all)?
-    let until = std.num.min<u64>(io.next_ping, io.stop_by)
+    // Once hung up there are no more PINGs to send.
+    let until = if io.hung_up { io.stop_by } else { std.num.min<u64>(io.next_ping, io.stop_by) }
     let now = std.sys.Clock.now()
     let wait = if until > now { std.num.min<u64>(until - now, LONGEST_WAIT_NS) } else { 0 }
     if max_wait is .Some(limit) { wait = std.num.min<u64>(wait, limit) }
@@ -424,7 +432,7 @@ priv fn deliver(mut st: State, events: std.sync.Channel<Event>, move msg: Msg) {
         return
     }
     let .Some(key) = std.SlotMap.Key.from_raw<Route>(msg.sid - 1) else { return }
-    let size = msg.payload.len()
+    let size = msg.size
     let .Some(route) = st.routes.get_view(key) else { return }
     let queued = send_to(route, size, move msg)
     let last = false
@@ -438,7 +446,10 @@ priv fn deliver(mut st: State, events: std.sync.Channel<Event>, move msg: Msg) {
 
 priv fn answer_request(mut st: State, move msg: Msg) {
     if !msg.subject.starts_with(st.inbox) { return }
-    let raw = std.num.parse_u64(msg.subject[st.inbox.len()..]) ?? std.u64.MAX
+    let token = msg.subject[st.inbox.len()..]
+    let end = token.find("_") ?? return
+    let raw = std.num.parse_u64(token[..end]) ?? return
+    if token != inbox_token(st, "r", raw) { return }
     let .Some(key) = std.SlotMap.Key.from_raw<std.sync.Sink<Msg>>(raw) else { return }
     if st.requests.remove(key) is .Some(sink) {
         let _ = sink.try_send(move msg)

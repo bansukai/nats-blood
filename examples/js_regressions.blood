@@ -1,0 +1,298 @@
+/// Checks faults found in review of readers and stores against a real server with JetStream;
+/// `regressions.sh` runs them all: `blood run examples.js_regressions.main -- URL CHECK`.
+/// Creates and deletes streams `BLOOD_R...` and buckets `blood_r_...`.
+namespace examples.js_regressions
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn verdict(broken: bool, text: str) needs { std.sys.Stdio } { say("${if broken { "FAILED" } else { "ok" }}: $text") }
+
+priv fn secs(n: i64) -> std.time.Duration { std.time.seconds(n) }
+
+priv fn text_of(got: Result<Vec<u8>, nats.Error>) -> str {
+    match got { .Ok(data) => std.bytes.to_str(data) ?? "(not text)", .Err(err) => "$err" }
+}
+
+priv fn update_text(got: Result<nats.Update, nats.Error>) -> str {
+    match got { .Ok(.CaughtUp) => "CaughtUp", .Ok(.Changed(e)) => e.key.clone(), .Err(err) => "$err" }
+}
+
+priv fn stream(js: nats.JetStream, name: str) fails { nats.Error } {
+    if (try js.delete_stream(name)) is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+    let _ = js.create_stream(nats.StreamConfig { name: name.clone(), subjects: ["$name.>"], storage: .Memory })?
+}
+
+priv fn objects(js: nats.JetStream, bucket: str) -> nats.ObjectStore from { js } fails { nats.Error } {
+    if (try js.delete_object_store(bucket)) is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+    js.create_object_store(nats.ObjectStoreConfig { bucket: bucket.clone(), storage: .Memory })?
+}
+
+priv fn keys(js: nats.JetStream, config: nats.KeyValueConfig) -> nats.KeyValue from { js } fails { nats.Error } {
+    if (try js.delete_key_value(config.bucket)) is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+    js.create_key_value(config)?
+}
+
+// Object stores
+
+priv fn change_after(s: nats.ObjectStore, wait: i64, to: str) needs { std.sys.Clock } fails { nats.Error } {
+    std.sys.Clock.sleep(std.time.Duration { ns: wait })
+    s.update_meta("a", nats.ObjectMeta { name: to.clone(), description: "new" })?
+}
+
+/// Changes or renames an object while it is replaced. Whatever comes first, nothing may get lost.
+priv fn racing(js: nats.JetStream, bucket: str, to: str) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    let s = objects(js, bucket)?
+    let broken: u64 = 0
+    let refused: u64 = 0
+    let why: str = ""
+    for i in 0..300 {
+        for name in ["a", "b"] { if (try s.delete(name)) is .Err(err) { if !err.is_not_found() { fail err.clone() } } }
+        let _ = s.put("a", "old data")?
+        let (put, changed) = scope {
+            let writer = fork { try s.put("a", "new data") }
+            let changed = try change_after(s, (i * 5_000).to_i64(), to)
+            (writer.join_ok(), changed)
+        }
+        if put is .Err(_) || changed is .Err(_) { refused += 1 }
+        for info in s.list()? {
+            let text = text_of(try s.get(info.meta.name))
+            if text != "old data" && text != "new data" {
+                broken += 1
+                why = " ($text)"
+            }
+        }
+        let newest = text_of(try s.get("a"))
+        if to == "a" && newest != "new data" {
+            broken += 1
+            why = " (got $newest)"
+        }
+    }
+    let left = s.status()?.stream.state.msgs
+    js.delete_object_store(bucket)?
+    // At most two objects with one chunk each.
+    verdict(broken > 0 || refused > 0 || left > 4, "change to '$to' while replacing, 300 times: $broken broken$why, $refused refused, $left messages left")
+}
+
+priv fn renamed(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let s = objects(js, "blood_r_ren")?
+    let _ = s.put("a", "precious")?
+    let u = s.start_put(nats.ObjectMeta { name: "a" })?
+    let wrote = try u.write("new")
+    let moved = try s.update_meta("a", nats.ObjectMeta { name: "b" })
+    let done = try u.finish()
+    let ok = wrote.is_ok() && moved.is_ok() && done.is_ok()
+    let (a, b) = (text_of(try s.get("a")), text_of(try s.get("b")))
+    js.delete_object_store("blood_r_ren")?
+    verdict(!ok || a != "new" || b != "precious", "renamed during an upload: 'a' has '$a', 'b' has '$b'")
+}
+
+priv fn overlap(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let s = objects(js, "blood_r_over")?
+    let u = s.start_put(nats.ObjectMeta { name: "a" })?
+    let wrote = try u.write("one")
+    let put = try s.put("a", "two")
+    let done = try u.finish()
+    let ok = wrote.is_ok() && put.is_ok() && done.is_ok()
+    let left = s.status()?.stream.state.msgs
+    let a = text_of(try s.get("a"))
+    js.delete_object_store("blood_r_over")?
+    verdict(!ok || left != 2 || a != "one", "overlapping uploads: $left messages, 2 expected; 'a' has '$a'")
+}
+
+priv fn no_direct(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let made = objects(js, "blood_r_nod")?
+    let _ = made.put("a", "data")?
+    let config = js.stream_info("OBJ_blood_r_nod")?.config
+    config.allow_direct = false
+    let _ = js.update_stream(config)?
+    let s = js.object_store("blood_r_nod")?
+    let a = text_of(try s.get("a"))
+    let put = try s.put("a", "more")
+    let b = text_of(try s.get("a"))
+    js.delete_object_store("blood_r_nod")?
+    verdict(a != "data" || put is .Err(_) || b != "more", "bucket without allow_direct: '$a', then '$b'")
+}
+
+priv fn copied(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let s = objects(js, "blood_r_orig")?
+    if (try js.delete_object_store("blood_r_copy")) is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+    let _ = s.put("a", "data")?
+    let _ = s.put("b", "data")?
+    let _ = js.create_stream(nats.StreamConfig {
+        name: "OBJ_blood_r_copy",
+        subjects: ["$$O.blood_r_copy.C.>", "$$O.blood_r_copy.M.>"],
+        storage: .Memory,
+        allow_rollup: true,
+        allow_direct: true,
+        discard: .New,
+        sources: [nats.StreamSource { name: "OBJ_blood_r_orig", transforms: [nats.SubjectTransform { source: "$$O.blood_r_orig.>", destination: "$$O.blood_r_copy.>" }] }],
+    })?
+    std.sys.Clock.sleep(secs(1))
+    let t = js.object_store("blood_r_copy")?
+    t.delete("a")?
+    let kept = text_of(try s.get("a"))
+    let gone = text_of(try t.get("a"))
+    // The copy has data of its own.
+    js.delete_object_store("blood_r_orig")?
+    let own = text_of(try t.get("b"))
+    js.delete_object_store("blood_r_copy")?
+    verdict(kept != "data" || own != "data" || !gone.contains("not found"), "deleted in the copy: original has '$kept', copy '$gone'; its own data: '$own'")
+}
+
+// Watching
+
+priv fn caught_up(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let kv = keys(js, nats.KeyValueConfig { bucket: "blood_r_ttl", ttl: secs(1), storage: .Memory })?
+    for key in ["a", "b"] { let _ = kv.put(key, "1")? }
+    let w = kv.watch()?
+    // Everything expires before it is read.
+    std.sys.Clock.sleep(secs(3))
+    let first = update_text(try w.next_timeout(secs(5)))
+    let put = try kv.put("c", "news")
+    let then = update_text(try w.next_timeout(secs(5)))
+    w.stop()
+    js.delete_key_value("blood_r_ttl")?
+    let _ = put?
+    verdict(first != "CaughtUp" || then != "c", "watching keys that expire: '$first', then '$then'")
+}
+
+priv fn caught_up_objects(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let s = objects(js, "blood_r_gone")?
+    for name in ["a", "b"] { let _ = s.put(name, "1")? }
+    let w = s.watch()?
+    let purged = try js.purge_stream("OBJ_blood_r_gone")
+    let got = try w.next_timeout(secs(5))
+    w.stop()
+    js.delete_object_store("blood_r_gone")?
+    let _ = purged?
+    let text: str = match got { .Ok(.CaughtUp) => "CaughtUp", .Ok(_) => "a change", .Err(err) => "$err" }
+    verdict(text != "CaughtUp", "watching objects that disappear: '$text'")
+}
+
+priv fn short_wait(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let kv = keys(js, nats.KeyValueConfig { bucket: "blood_r_wait", storage: .Memory })?
+    let w = kv.watch()?
+    let start = update_text(try w.next_timeout(secs(2)))
+    let gone = try js.delete_key_value("blood_r_wait")
+    let worst: u64 = 0
+    for _ in 0..5 {
+        let began = std.sys.Clock.now()
+        let _ = update_text(try w.next_timeout(std.time.millis(100)))
+        worst = std.num.max<u64>(worst, (std.sys.Clock.now() - began) / 1_000_000)
+    }
+    // It goes on once the bucket is back.
+    let back: Result<u64, nats.Error> = try { keys(js, nats.KeyValueConfig { bucket: "blood_r_wait", storage: .Memory })?.put("a", "1")? }
+    let next = update_text(try w.next_timeout(secs(8)))
+    w.stop()
+    js.delete_key_value("blood_r_wait")?
+    gone?
+    let _ = back?
+    verdict(start != "CaughtUp" || worst > 400 || next != "a", "deleted bucket: waits of 100 ms took up to $worst ms; after it came back: '$next'")
+}
+
+// Consumers
+
+priv fn pinned(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    stream(js, "BLOOD_R1")?
+    for _ in 0..6 { let _ = js.publish("BLOOD_R1.a", "x")? }
+    let _ = js.create_consumer("BLOOD_R1", nats.ConsumerConfig { name: "c", priority: .PinnedClient, priority_groups: ["g"], pinned_ttl: secs(20) })?
+    let options = nats.FetchOptions { wait: secs(2), priority: nats.PriorityOptions { group: "g" } }
+    let counts: Vec<u64> = []
+    for i in 0..3 {
+        // Someone takes the pin away once.
+        if i == 2 { js.unpin_consumer("BLOOD_R1", "c", "g")? }
+        let got = js.fetch("BLOOD_R1", "c", 2, options)?
+        if got.len() == 0 { got = js.fetch("BLOOD_R1", "c", 2, options)? }
+        for m in got { js.ack(m)? }
+        counts.push(got.len())
+    }
+    js.delete_stream("BLOOD_R1")?
+    verdict(counts != [2, 2, 2], "fetches from a pinned consumer got $counts")
+}
+
+priv fn padded(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    stream(js, "BLOOD_R2")?
+    let pad: str = "x"
+    for _ in 0..400 { pad.push(" ") }
+    for _ in 0..200 { let _ = js.publish("BLOOD_R2.a", "hello", nats.StoreOptions { headers: [nats.Header { name: "H", value: pad.clone() }] })? }
+    let _ = js.create_consumer("BLOOD_R2", nats.ConsumerConfig { name: "c", ack: .None })?
+    let m = js.consume("BLOOD_R2", "c", nats.ConsumeOptions { max_messages: 10, max_bytes: 10_000 })?
+    let got: u64 = 0
+    let done: Result<(), nats.Error> = try { while got < 200 { if m.next_timeout(secs(5))? is .Some(_) { got += 1 } } }
+    m.stop()
+    js.delete_stream("BLOOD_R2")?
+    verdict(done is .Err(_), "headers with spaces and max_bytes: read $got of 200")
+}
+
+priv fn silent(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    stream(js, "BLOOD_R3")?
+    let _ = js.create_consumer("BLOOD_R3", nats.ConsumerConfig { name: "c", deliver_subject: "blood_r3_out", idle_heartbeat: secs(1) })?
+    let p = js.push("BLOOD_R3", "c")?
+    let poll = std.time.millis(300)
+    let early: u64 = 0
+    for _ in 0..12 { if (try p.next_timeout(poll)) is .Err(.NoHeartbeat) { early += 1 } }
+    let gone = try js.delete_consumer("BLOOD_R3", "c")
+    let noticed: u64 = 0
+    for _ in 0..12 { if (try p.next_timeout(poll)) is .Err(.NoHeartbeat) { noticed += 1 } }
+    p.stop()
+    // Any client may ask for such a heartbeat.
+    let _ = js.create_consumer("BLOOD_R3", nats.ConsumerConfig { name: "d", deliver_subject: "blood_r3_too", idle_heartbeat: std.time.Duration { ns: 5_000_000_000_000_000_000 } })?
+    let q = js.push("BLOOD_R3", "d")?
+    let quiet = try q.next_timeout(poll)
+    q.stop()
+    js.delete_stream("BLOOD_R3")?
+    gone?
+    verdict(early > 0 || noticed == 0 || !(quiet is .Err(.Timeout(_))), "polling a push consumer: NoHeartbeat $early times while alive, $noticed times after it was deleted")
+}
+
+priv fn short_ttl(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let kv = keys(js, nats.KeyValueConfig { bucket: "blood_r_key", limit_marker_ttl: secs(10), storage: .Memory })?
+    let _ = kv.create("k", "v", .Some(secs(1)))?
+    let before = kv.get("k")? is .Some(_)
+    std.sys.Clock.sleep(secs(3))
+    let after = kv.get("k")? is .Some(_)
+    js.delete_key_value("blood_r_key")?
+    verdict(!before || after, "key with a shorter life than limit_marker_ttl: there $before, after it $after")
+}
+
+priv fn run(c: nats.Conn, check: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let js = c.jetstream()
+    match check {
+        "race-meta" => racing(js, "blood_r_meta", "a")?,
+        "race-rename" => racing(js, "blood_r_name", "b")?,
+        "renamed" => renamed(js)?,
+        "overlap" => overlap(js)?,
+        "no-direct" => no_direct(js)?,
+        "copied" => copied(js)?,
+        "caught-up" => caught_up(js)?,
+        "caught-up-objects" => caught_up_objects(js)?,
+        "short-wait" => short_wait(js)?,
+        "pinned" => pinned(js)?,
+        "padded" => padded(js)?,
+        "silent" => silent(js)?,
+        "short-ttl" => short_ttl(js)?,
+        // Listens for the largest message a server allows.
+        "big" => {
+            let sub = c.subscribe("big")?
+            let sent = try c.publish("big", Vec.filled<u8>(67_108_864, 'x'))
+            let got = try sub.next_timeout(secs(15))
+            c.unsubscribe(move sub)
+            sent?
+            verdict(got is .Err(_), "message of 64 MiB: ${if got is .Err(err) { "$err" } else { "arrived" }}, ${c.status()}")
+        }
+        _ => fail .Invalid("unknown check"),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let (config, rest) = examples.settings()?
+    let check: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let done: Result<Result<(), nats.Error>, nats.Error> = provide { std.tasks.PoolTasks } { try nats.connect(config) { c => try run(c, check) } }
+    match done {
+        .Ok(.Ok(_)) => 0,
+        .Ok(.Err(err)) | .Err(err) => {
+            say("$check: ended with $err")
+            1
+        }
+    }
+}

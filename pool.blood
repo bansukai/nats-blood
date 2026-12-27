@@ -63,6 +63,17 @@ priv fn pool_failed(mut p: Pool, err: Error, max: Option<u64>) -> bool {
     p.list.len() > 0
 }
 
+/// Mixes the servers, except for the one in use.
+priv fn pool_shuffle(mut p: Pool) needs { std.sys.Random } fails { Error } {
+    let n = p.list.len() - 1
+    for i in 1..n {
+        let j = random_u64()? % (n - i + 1) + i - 1
+        let picked = p.list[j].clone()
+        p.list[j] = p.list[i - 1].clone()
+        p.list[i - 1] = move picked
+    }
+}
+
 /// Updates the discovered servers to match `addresses`, keeping the one in use.
 priv fn pool_discover(mut p: Pool, addresses: Vec<str>) {
     // Servers that find no other cluster member send no list.
