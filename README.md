@@ -55,7 +55,24 @@ The program must provide tasks, for example `provide { std.tasks.PoolTasks } { .
 `Config.from_url` takes several URLs separated by commas, and other members of a cluster are found
 automatically.
 
-Not supported: TLS, NKEY/JWT credentials and JetStream. Passwords and tokens are sent unencrypted, so use it only on a network you trust.
+## Encryption and login
+
+A `tls://` URL, `TlsConfig.required` or a server that insists turns on TLS, checked against the
+system's trusted certificates or the ones you give in `TlsConfig.roots`. For NKEY and JWT logins,
+read the file and pass its text on:
+
+```rust
+let config = nats.Config.from_url("tls://nats.example.com")?
+config.creds = .Some(nats.Creds.parse(std.sys.Fs.read_text("user.creds")?)?)
+```
+
+When a JWT is about to expire, `conn.set_creds` replaces it for the next login.
+
+- **Blood's TLS has not been audited.** Its authors say not to rely on it in production yet.
+- TLS 1.3 only, and no client certificates: Blood supports neither TLS 1.2 nor the latter.
+- Without TLS, passwords and tokens are sent as plain text. NKEY secrets never leave the program.
+
+Not supported yet: JetStream.
 
 ## Develop
 
@@ -63,6 +80,7 @@ Not supported: TLS, NKEY/JWT credentials and JetStream. Passwords and tokens are
 blood test                                   # no NATS server needed
 blood check && blood lint
 blood run examples.hello.main -- nats://127.0.0.1:4222
+blood run examples.reconnect.main -- nats://127.0.0.1:4222 30   # restart the server meanwhile
 ```
 
 To test against a real server, run these in separate terminals:
@@ -72,3 +90,5 @@ docker run --rm -p 127.0.0.1:4222:4222 nats:2.15
 nats reply svc.echo pong
 blood run examples.integration.main -- nats://127.0.0.1:4222
 ```
+
+It also takes `--ca FILE`, `--creds FILE`, `--nkey FILE` and `--tls-first`.

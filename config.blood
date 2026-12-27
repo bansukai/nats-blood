@@ -8,6 +8,19 @@ pub struct Server {
     pub user: str = "",
     pub password: str = "",
     pub token: str = "",
+    /// Encrypt even if the server does not insist on it.
+    pub tls: bool = false,
+    /// Name on the server's certificate, if it is not `host`.
+    pub tls_name: str = "",
+}
+
+/// How to encrypt. TLS is used if `required` is set, the URL is `tls://`, or the server insists.
+pub struct TlsConfig {
+    pub required: bool = false,
+    /// Trusted certificates in PEM format; empty for the system's own.
+    pub roots: str = "",
+    /// Start with TLS instead of upgrading after the server's greeting. The server must expect it.
+    pub handshake_first: bool = false,
 }
 
 pub struct Config {
@@ -15,6 +28,9 @@ pub struct Config {
     pub user: str = "",
     pub password: str = "",
     pub token: str = "",
+    /// NKEY or JWT login; replaces user, password and token.
+    pub creds: Option<Creds> = .None,
+    pub tls: TlsConfig = TlsConfig {},
     /// Connection name shown by server monitoring.
     pub name: str = "",
     /// Whether the server sends this client its own matching messages.
@@ -99,19 +115,22 @@ pub fn Config.from_url(urls: str) -> Config fails { Error } {
     Config { servers }
 }
 
-/// Parses `nats://[user:password@ | token@]host[:port]`; `nats://` may be left out. IPv6 hosts need
-/// brackets. Credentials may be percent-encoded.
+/// Parses `nats://[user:password@ | token@]host[:port]`; `nats://` may be left out, and `tls://`
+/// asks for encryption. IPv6 hosts need brackets. Credentials may be percent-encoded.
 pub fn Server.from_url(url: str) -> Server fails { Error } {
-    if url.starts_with("tls://") { fail Error.Unsupported("TLS is not supported") }
     if has_blank_or_control(url) { fail Error.Config("URL contains whitespace or control characters") }
+    let server = Server {}
     let rest: str = url.clone()
+    if rest.starts_with("tls://") {
+        server.tls = true
+        rest = rest[6..].clone()
+    }
     if rest.starts_with("nats://") { rest = rest[7..].clone() }
     if rest.contains("://") { fail Error.Config("URL must start with nats://") }
     if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
     if rest.contains("/") || rest.contains("?") || rest.contains("#") {
         fail Error.Config("URL must not have a path, query or fragment")
     }
-    let server = Server {}
     let at = rest.find("@") ?? std.u64.MAX
     if at != std.u64.MAX {
         let creds: str = rest[0..at].clone()

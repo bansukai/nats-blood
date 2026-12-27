@@ -1,0 +1,129 @@
+/// Encrypted connections, against an in-process server with certificates made on the spot.
+namespace nats
+
+priv const CA_KEY: [u8; 32] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+priv const LEAF_KEY: [u8; 32] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+priv const CA_SERIAL: [u8; 16] = [1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+priv const LEAF_SERIAL: [u8; 16] = [2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+priv struct Certs { ca: Vec<u8>, leaf: Vec<u8>, stranger: Vec<u8> }
+
+priv fn certs_for(host: str) -> Certs needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now = std.sys.Clock.wall()
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - 3_600_000_000_000 },
+        not_after: std.time.Timestamp { ns: now.ns + 3_600_000_000_000 },
+    }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "test", key: CA_KEY, serial: CA_SERIAL, validity })?
+    let leaf = tls.cert_leaf_p256(host, validity, ca, CA_KEY, LEAF_KEY, LEAF_SERIAL)?
+    let stranger = tls.cert_ca_p256(tls.CertAuthority { common_name: "stranger", key: LEAF_KEY, serial: CA_SERIAL, validity })?
+    Certs { ca, leaf, stranger }
+}
+
+/// Accepts one encrypted client. Returns what it sent after logging in, and fails if it could not.
+priv fn serve_tls(listener: std.os.Fd, certs: Certs, greet_first: bool) -> str needs { std.sys.Net } fails { std.sys.IoError, tls.Error, tls.ServerConfigError, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    if greet_first { std.sys.Net.send(fd, "INFO {\"tls_required\":true}\r\n")? }
+    let identity = tls.ServerIdentity { chain: [certs.leaf.clone()], key: tls.ServerKey.p256(LEAF_KEY)? }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0) })?
+    let hs = server.handshake([7; 32])
+    server.close()
+    let rx = std.bytes.Bytes.new()
+    let session = accept_tls(fd, move hs, mut rx)?
+    defer session.abort()
+    let tx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    if !greet_first { seal(mut session, "INFO {}\r\n", mut tx)? }
+    let logged_in = false
+    loop {
+        while !(session.open(mut rx, mut plain, mut tx)? is .NeedMore | .PeerClosed) {}
+        if !logged_in && plain.view_of().ends_with("PING\r\n") {
+            logged_in = true
+            plain.clear()
+            seal(mut session, "PONG\r\n", mut tx)?
+        }
+        if tx.len() > 0 { std.sys.Net.send(fd, tx)? }
+        tx.clear()
+        if session.peer_closed() || std.sys.Net.recv_upto(fd, mut rx, 65_536)? == 0 { break }
+    }
+    plain.to_str()?
+}
+
+priv fn seal(mut session: tls.Session, text: str, mut tx: std.bytes.Bytes) fails { tls.Error } {
+    tx.reserve(tls.sealed_len(text.len()))
+    session.seal(text, mut tx)?
+}
+
+priv fn accept_tls(fd: std.os.Fd, move hs: tls.ServerHandshake, mut rx: std.bytes.Bytes) -> tls.Session needs { std.sys.Net } fails { tls.Error, std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    loop (state: tls.ServerHandshake = move hs) {
+        match move state.step(mut rx, mut tx)? {
+            .Established { session, .. } => {
+                let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, tx)
+                if sent is .Err(err) {
+                    session.abort()
+                    fail err.clone()
+                }
+                return session
+            }
+            .NeedMore { hs: waiting } => {
+                let got: Result<u64, std.sys.IoError> = try {
+                    if tx.len() > 0 { std.sys.Net.send(fd, tx)? }
+                    .Ok(std.sys.Net.recv_upto(fd, mut rx, 65_536)?)
+                } catch { err => .Err(err) }
+                tx.clear()
+                if !(got is .Ok(n) && n > 0) {
+                    let at = waiting.abort()
+                    fail tls.Error.Truncated { at }
+                }
+                continue(move waiting)
+            }
+        }
+    }
+}
+
+/// Publishes 200 KB over TLS. Returns the client's result and what the server received.
+priv fn try_tls(host: str, trusted: bool, first: bool) -> (Option<Error>, str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, tls.CertWriteError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let certs = certs_for(host)?
+    let roots = std.bytes.to_str(tls.cert_pem(if trusted { certs.ca } else { certs.stranger })) ?? ""
+    let config = Config {
+        servers: [Server { port, tls_name: "nats.test" }],
+        tls: TlsConfig { required: true, roots, handshake_first: first },
+        reconnect: false,
+    }
+    scope {
+        let server = fork { serve_tls(listener, certs, !first) ?? "(server failed)" }
+        let big: Vec<u8> = Vec.filled(200_000, 'x')
+        let done: Result<Result<(), Error>, Error> = try connect(config) { c => try c.publish("a", big) }
+        let err: Option<Error> = match done {
+            .Ok(.Ok(_)) => .None,
+            .Ok(.Err(e)) => .Some(e.clone()),
+            .Err(e) => .Some(e.clone()),
+        }
+        (err, server.join_ok())
+    }
+}
+
+test "encrypted connections" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        for first in [false, true] {
+            let (err, seen) = try_tls("nats.test", true, first)?
+            assert err is .None
+            assert seen.starts_with("PUB a 200000\r\nxxx") && seen.len() == 200_016
+        }
+    }
+}
+
+test "certificates that don't fit are refused before logging in" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let (wrong_name, seen) = try_tls("other.test", true, false)?
+        assert wrong_name is .Some(.Tls(_)) && !seen.contains("CONNECT")
+        let (unknown_ca, _) = try_tls("nats.test", false, false)?
+        assert unknown_ca is .Some(.Tls(_))
+    }
+}

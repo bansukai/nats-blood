@@ -89,6 +89,8 @@ priv linear struct State {
     info: ServerInfo,
     /// Address of the current or last server.
     server: str,
+    /// What to log in with next time.
+    creds: Option<Creds>,
     /// While false, only publishes and PINGs are queued: subscriptions are sent on reconnecting.
     online: bool,
     /// Set by [[Conn.reconnect]].
@@ -406,6 +408,10 @@ pub fn Conn.status(c: Conn) -> Status {
 
 /// Address of the current server, or of the last one while reconnecting.
 pub fn Conn.server(c: Conn) -> str { c.state.with { mut st => st.server.clone() } }
+
+/// Uses new credentials from the next login on, for example when a JWT is about to expire. Call
+/// [[Conn.reconnect]] to use them now.
+pub fn Conn.set_creds(c: Conn, creds: Creds) { c.state.with { mut st => st.creds = .Some(creds.clone()) } }
 
 /// Drops the current connection and makes a new one, for example to spread clients again after a
 /// cluster has grown. Does not wait for it.

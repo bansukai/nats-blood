@@ -1,0 +1,204 @@
+/// A non-blocking socket, plain or encrypted. Only this file knows which.
+namespace nats
+
+priv const READ_CHUNK: u64 = 65_536
+/// Plain bytes encrypted at a time. If the connection breaks, at most this much is lost unsent.
+priv const SEAL_CHUNK: u64 = 65_536
+
+priv linear struct Wire {
+    fd: std.os.Fd,
+    tls: Option<tls.Session>,
+    /// Bytes to and from the socket when they differ from what callers see.
+    raw_in: std.bytes.Bytes,
+    raw_out: std.bytes.Bytes,
+}
+
+priv fn new_wire(move fd: std.os.Fd) -> Wire {
+    Wire { fd: move fd, tls: .None, raw_in: std.bytes.Bytes.new(), raw_out: std.bytes.Bytes.new() }
+}
+
+priv fn close_wire(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, tls, .. } = move w
+    end_session(move tls)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn tls_error(err: tls.Error) -> Error { Error.Tls(std.text.show(err)) }
+
+/// Sends bytes of `data` from `at`. Returns how many were taken, or `.None` if the socket is full.
+priv fn wire_send(mut w: Wire, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    if w.tls is .None { return send_raw(w.fd, data, at)? }
+    if !wire_flush(mut w)? { return .None }
+    let n = std.num.min<u64>(data.len() - at, SEAL_CHUNK)
+    let failed: Option<tls.Error> = .None
+    match move std.mem.replace(mut w.tls, .None) {
+        .Some(session) => {
+            w.raw_out.reserve(tls.sealed_len(n))
+            failed = session.seal(data.view_of()[at..at + n], mut w.raw_out).err()
+            set_session(mut w, move session)
+        }
+        .None => (),
+    }
+    if failed is .Some(err) { fail tls_error(err) }
+    .Some(n)
+}
+
+priv fn send_raw(fd: std.os.Fd, data: std.bytes.Bytes, at: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    try { .Some(std.sys.Net.send_from(fd, data, at)?) } catch {
+        err => if err.kind is .WouldBlock { .None } else if err.is_interrupted() { .Some(0) } else { fail io_error(err) }
+    }
+}
+
+/// Sends encrypted bytes that are still waiting. Returns whether all are gone.
+priv fn wire_flush(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    let at: u64 = 0
+    while at < w.raw_out.len() {
+        let sent = send_raw(w.fd, w.raw_out, at)?
+        let .Some(n) = sent else {
+            w.raw_out.consume(at)
+            return false
+        }
+        at += n
+    }
+    w.raw_out.clear()
+    true
+}
+
+/// Reads what has arrived, at most 64 KiB. Returns how much came over the network: `.None` if
+/// nothing, 0 if the server hung up. Encrypted data may take several reads to yield any bytes.
+priv fn wire_recv(mut w: Wire, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    if w.tls is .None { return recv_raw(w.fd, mut into)? }
+    let got = recv_raw(w.fd, mut w.raw_in)?
+    if !(got is .Some(_)) { return .None }
+    let closed = open_records(mut w, mut into)?
+    if closed { .Some(0) } else { got }
+}
+
+priv fn recv_raw(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    try { .Some(std.sys.Net.recv_upto(fd, mut into, READ_CHUNK)?) } catch {
+        err => if err.kind is .WouldBlock || err.is_interrupted() { .None } else { fail io_error(err) }
+    }
+}
+
+/// Decrypts every complete record. Returns whether the server said it is closing.
+priv fn open_records(mut w: Wire, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { Error } {
+    let failed: Option<tls.Error> = .None
+    let closed = false
+    match move std.mem.replace(mut w.tls, .None) {
+        .Some(session) => {
+            loop {
+                match move (try session.open(mut w.raw_in, mut into, mut w.raw_out)) {
+                    .Ok(.NeedMore) => break,
+                    .Ok(.PeerClosed) => {
+                        closed = true
+                        break
+                    }
+                    .Ok(_) => (),
+                    .Err(err) => {
+                        failed = .Some(err.clone())
+                        break
+                    }
+                }
+            }
+            set_session(mut w, move session)
+        }
+        .None => (),
+    }
+    if failed is .Some(err) {
+        // Tells the server why; the connection is over either way.
+        let _ = wire_flush(mut w) catch { _ => fail tls_error(err) }
+        fail tls_error(err)
+    }
+    closed
+}
+
+/// Closes this side only. Returns false if that has to wait for the socket.
+priv fn wire_hang_up(mut w: Wire) -> bool needs { std.sys.Net } fails { Error } {
+    match move std.mem.replace(mut w.tls, .None) {
+        .Some(session) => {
+            session.close_notify_in_place(mut w.raw_out)
+            set_session(mut w, move session)
+        }
+        .None => (),
+    }
+    if !wire_flush(mut w)? { return false }
+    try { std.sys.Net.shutdown_write(w.fd)? } catch { err => fail io_error(err) }
+    true
+}
+
+// With a deadline, for logging in
+
+/// Reads at least one byte. Data that has already arrived is read even if the deadline has passed.
+priv fn read_some(mut w: Wire, mut into: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let before = into.len()
+    loop {
+        if wire_recv(mut w, mut into)? is .Some(n) {
+            if into.len() > before { return }
+            if n == 0 { fail Error.Io("server closed the connection") }
+        } else {
+            wait_ready(w.fd, .Readable, deadline, "read timed out")?
+        }
+    }
+}
+
+priv fn write_all(mut w: Wire, data: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    while at < data.len() || !wire_flush(mut w)? {
+        let sent: Option<u64> = if at < data.len() { wire_send(mut w, data, at)? } else { .None }
+        match sent {
+            .Some(n) => at += n,
+            .None => wait_ready(w.fd, .Writable, deadline, "write timed out")?,
+        }
+    }
+}
+
+/// Encrypts the connection from here on, checking the server's certificate against `name`.
+priv fn start_tls(mut w: Wire, name: str, config: TlsConfig, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let roots = try {
+        if config.roots.len() > 0 { tls.TrustStore.from_pem(config.roots)? } else { tls.TrustStore.system()? }
+    } catch { err => fail tls_error(err) }
+    let server_name = tls.ServerName.parse(name) catch { _ => fail Error.Tls("invalid server name") }
+    let raw = std.sys.Random.bytes(32) catch { _ => fail Error.Io("no random bytes available") }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = raw[i] }
+    let client = tls.ClientConfig { server_name, roots: move roots }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    // Until `w.tls` is set, reads and writes below are the raw handshake.
+    loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move client, seed, std.sys.Clock.wall())) {
+        let step: Result<tls.Progress, tls.Error> = try hs.step(mut rx, mut tx)
+        let sent: Result<(), Error> = try write_all(mut w, tx, deadline)
+        tx.clear()
+        match move step {
+            .Err(err) => fail tls_error(err),
+            .Ok(.Established { session, .. }) => {
+                if sent is .Err(err) {
+                    session.abort()
+                    fail err.clone()
+                }
+                w.raw_in = move rx
+                set_session(mut w, move session)
+                return
+            }
+            .Ok(.NeedMore { hs: waiting }) => {
+                let got: Result<(), Error> = if sent is .Err(_) { sent } else { try read_some(mut w, mut rx, deadline) }
+                if got is .Err(err) {
+                    let _ = waiting.abort()
+                    fail err.clone()
+                }
+                continue(move waiting)
+            }
+        }
+    }
+}
+
+priv fn set_session(mut w: Wire, move session: tls.Session) {
+    end_session(std.mem.replace(mut w.tls, .Some(move session)))
+}
+
+priv fn end_session(move session: Option<tls.Session>) {
+    match move session {
+        .Some(s) => s.abort(),
+        .None => (),
+    }
+}

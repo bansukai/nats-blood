@@ -46,7 +46,7 @@ priv fn serve(listener: std.os.Fd, mode: Mode) -> str needs { std.sys.Net } fail
 
 /// Runs `body` as a client of a fake server, returning its result and what the server received.
 priv fn against<T: std.Portable>(mode: Mode, config: Config, body: (Conn) -> T from { body }) -> (T, str)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -61,7 +61,7 @@ priv fn against<T: std.Portable>(mode: Mode, config: Config, body: (Conn) -> T f
 priv fn soon() -> std.time.Duration { std.time.seconds(5) }
 
 test "everything published before the block ends arrives" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let (sent, seen) = against(.Echo, Config {}) { c => {
             let ok = true
             for i in 0..5_000 { if (try c.publish("a", "$i")) is .Err(_) { ok = false } }
@@ -80,7 +80,7 @@ priv fn ask(c: Conn, from: u64) -> bool fails { Error } {
 }
 
 test "tasks share a connection and get their own replies" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let (ok, seen) = against(.Echo, Config {}) { c => {
             let r: Result<bool, Error> = try {
                 let (x, y, z) = all { ask(c, 0)?, ask(c, 1_000)?, ask(c, 2_000)? }
@@ -95,7 +95,7 @@ test "tasks share a connection and get their own replies" {
 }
 
 test "a silent server ends every wait" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let (ok, _) = against(.Silent, Config { ping_interval: std.time.millis(20), reconnect: false }) { c => {
             let asked = try c.request("svc", "x", soon())
             let flushed = try c.flush(soon())
@@ -106,7 +106,7 @@ test "a silent server ends every wait" {
 }
 
 test "a request times out without hurting the connection" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let (ok, _) = against(.Silent, Config {}) { c => {
             let asked = try c.request("svc", "x", std.time.millis(20))
             asked is .Err(.Timeout(_)) && c.status() == .Connected
@@ -116,7 +116,7 @@ test "a request times out without hurting the connection" {
 }
 
 test "a lost connection ends subscriptions and calls" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let (ok, _) = against(.HangUp, Config { reconnect: false }) { c => {
             let r: Result<bool, Error> = try {
                 let sub = c.subscribe("a")?
@@ -132,7 +132,7 @@ test "a lost connection ends subscriptions and calls" {
 }
 
 test "nobody listening is an error, not a hang" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let r: Result<bool, Error> = try connect(Config { servers: [Server { port: 1 }] }) { _c => true }
         assert r is .Err(.Io(_))
     }
@@ -146,7 +146,7 @@ priv fn serve_twice(listener: std.os.Fd) -> str needs { std.sys.Net } fails { st
 }
 
 test "subscriptions and unsent messages survive a lost connection" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -176,7 +176,7 @@ priv fn ride_out(c: Conn) -> bool fails { Error } {
 }
 
 test "the block can start before any server answers" {
-    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
         let config = Config { servers: [Server { port: 1 }], retry_first_connect: true, max_reconnects: .Some(3), reconnect_wait: std.time.millis(5), max_queued_bytes: 20 }
         let ok = connect(config) { c => {
             let early = try c.publish("a", "fits")

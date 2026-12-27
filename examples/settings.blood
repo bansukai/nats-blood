@@ -1,0 +1,31 @@
+/// Command-line settings shared by the examples.
+namespace examples
+
+pub const USAGE: str = "[URLS] [--ca FILE] [--creds FILE] [--nkey FILE] [--tls-first]"
+
+/// Reads a config from the arguments. Anything unknown is returned as it is.
+pub fn settings() -> (nats.Config, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let config = nats.Config {}
+    let rest: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let value: str = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--ca" => config.tls.roots = std.sys.Fs.read_text(value)?,
+            "--creds" => config.creds = .Some(nats.Creds.parse(std.sys.Fs.read_text(value)?)?),
+            "--nkey" => config.creds = .Some(nats.Creds.from_seed(std.sys.Fs.read_text(value)?)?),
+            "--tls-first" => {
+                config.tls.handshake_first = true
+                config.tls.required = true
+                continue(i + 1)
+            }
+            arg => {
+                if i == 0 { config.servers = nats.Config.from_url(arg)?.servers } else { rest.push(arg.clone()) }
+                continue(i + 1)
+            }
+        }
+        continue(i + 2)
+    }
+    (config, rest)
+}

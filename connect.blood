@@ -9,7 +9,7 @@ namespace nats
 ///
 /// If the connection is lost it is made again in the background; see `Config.reconnect` and
 /// [[Event]].
-pub fn connect<T>(config: Config, body: (Conn) -> T from { body } fails E) -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, E } {
+pub fn connect<T>(config: Config, body: (Conn) -> T from { body } fails E) -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, E } {
     let inbox = new_inbox()?
     let pool = new_pool(config)?
     let first: Option<Link> = match move (try first_link(mut pool, config)) {
@@ -30,7 +30,7 @@ pub fn connect<T>(config: Config, body: (Conn) -> T from { body } fails E) -> T 
 
 /// A connection that has logged in, and the bytes that arrived after the login.
 priv linear struct Link {
-    fd: std.os.Fd,
+    wire: Wire,
     server: str,
     info: ServerInfo,
     rx: std.bytes.Bytes,
@@ -40,15 +40,15 @@ priv linear struct Link {
 priv fn drop_link(move link: Option<Link>) needs { std.sys.Net } {
     match move link {
         .Some(l) => {
-            let Link { fd, .. } = move l
-            std.sys.Net.close_quiet(move fd)
+            let Link { wire, .. } = move l
+            close_wire(move wire)
         }
         .None => (),
     }
 }
 
 /// Tries each server once.
-priv fn first_link(mut pool: Pool, config: Config) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn first_link(mut pool: Pool, config: Config) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let last = Error.Config("no servers given")
     for _ in 0..pool.list.len() {
         let server = pool_next(mut pool)
@@ -61,13 +61,13 @@ priv fn first_link(mut pool: Pool, config: Config) -> Link needs { std.sys.Net, 
 }
 
 /// Connects and logs in to one server.
-priv fn open_link(server: Server, config: Config) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn open_link(server: Server, config: Config) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let deadline = deadline_after(config.connect_timeout)
-    let fd = dial(server.host, server.port, deadline)?
-    match move (try handshake(fd, config, server, deadline)) {
-        .Ok(hello) => Link { fd: move fd, server: server.address(), info: hello.info, rx: hello.rx, rx_pos: hello.rx_pos },
+    let wire = new_wire(dial(server.host, server.port, deadline)?)
+    match move (try handshake(mut wire, config, server, deadline)) {
+        .Ok(hello) => Link { wire: move wire, server: server.address(), info: hello.info, rx: hello.rx, rx_pos: hello.rx_pos },
         .Err(err) => {
-            std.sys.Net.close_quiet(move fd)
+            close_wire(move wire)
             fail err
         }
     }
@@ -80,20 +80,30 @@ priv struct Hello {
     rx_pos: u64,
 }
 
-/// Reads INFO, logs in, and waits for the PONG that shows the login was accepted.
-priv fn handshake(fd: std.os.Fd, config: Config, server: Server, deadline: u64) -> Hello needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    try { std.sys.Net.set_nonblocking(fd, true)? } catch { err => fail io_error(err) }
+/// Reads INFO, encrypts if needed, logs in, and waits for the PONG that shows the login was accepted.
+priv fn handshake(mut w: Wire, config: Config, server: Server, deadline: u64) -> Hello needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    try { std.sys.Net.set_nonblocking(w.fd, true)? } catch { err => fail io_error(err) }
+    let name = if server.tls_name.len() > 0 { server.tls_name } else { server.host }
+    if config.tls.handshake_first { start_tls(mut w, name, config.tls, deadline)? }
     let h = Hello { info: ServerInfo {}, rx: std.bytes.Bytes.new(), rx_pos: 0 }
-    let .Info(info) = read_frame(fd, mut h, deadline)? else { fail .Protocol("server did not start with INFO") }
+    let .Info(info) = read_frame(mut w, mut h, deadline)? else { fail .Protocol("server did not start with INFO") }
     h.info = info
-    if h.info.tls_required { fail .Unsupported("server requires TLS") }
+    let encrypt = config.tls.required || server.tls || h.info.tls_required
+    if encrypt && w.tls is .None {
+        if !h.info.tls_required && !h.info.tls_available { fail .Tls("server does not offer TLS") }
+        // Anything here was sent unencrypted, perhaps by someone in between.
+        if h.rx.len() > h.rx_pos { fail .Protocol("server sent data before starting TLS") }
+        start_tls(mut w, name, config.tls, deadline)?
+    }
+    let sig: str = ""
+    if config.creds is .Some(creds) { sig = sign_nonce(creds, h.info.nonce)? }
     let tx = std.bytes.Bytes.new()
     defer tx.zeroize()
-    encode_connect(mut tx, config, server)
+    encode_connect(mut tx, config, server, w.tls is .Some(_), sig)?
     tx.push_str("PING\r\n")
-    write_all(fd, tx, deadline)?
+    write_all(mut w, tx, deadline)?
     loop {
-        match read_frame(fd, mut h, deadline)? {
+        match read_frame(mut w, mut h, deadline)? {
             .Pong => return h,
             .Info(next) => h.info = next,
             .Err(text) => fail server_error(text),
@@ -110,13 +120,13 @@ priv fn server_error(text: str) -> Error {
     .Server(text.clone())
 }
 
-priv fn read_frame(fd: std.os.Fd, mut h: Hello, deadline: u64) -> Frame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn read_frame(mut w: Wire, mut h: Hello, deadline: u64) -> Frame needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     loop {
         if parse_frame(h.rx, h.rx_pos)? is .Some((frame, end)) {
             h.rx_pos = end
             return frame
         }
-        read_some(fd, mut h.rx, deadline)?
+        read_some(mut w, mut h.rx, deadline)?
     }
 }
 
@@ -136,6 +146,7 @@ priv fn new_conn(config: Config, inbox: str) -> Conn {
             // Until the first server says otherwise.
             info: ServerInfo { headers: true },
             server: "",
+            creds: config.creds.clone(),
             online: false,
             renew: false,
             routes: std.SlotMap.new<Route>(),

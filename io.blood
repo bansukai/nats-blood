@@ -30,7 +30,7 @@ priv struct Io {
 }
 
 /// Runs until the block ends or no server can be reached. `start` holds the first connection.
-priv fn run_io(c: Conn, config: Config, pool: Pool, start: std.sync.Mutex<Option<Link>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn run_io(c: Conn, config: Config, pool: Pool, start: std.sync.Mutex<Option<Link>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let first = start.with { mut s => std.mem.replace(mut s, .None) }
     let opened: Result<Io, Error> = try open_io(c)
     match move opened {
@@ -48,11 +48,11 @@ priv fn run_io(c: Conn, config: Config, pool: Pool, start: std.sync.Mutex<Option
 }
 
 /// Uses one connection after another. Returns why it stopped.
-priv fn keep_connected(mut io: Io, c: Conn, config: Config, mut pool: Pool, move first: Option<Link>) -> Error needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn keep_connected(mut io: Io, c: Conn, config: Config, mut pool: Pool, move first: Option<Link>) -> Error needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     loop (current: Option<Link> = move first) {
         match move current {
             .Some(link) => {
-                let done: Result<(), Error> = try run_link(mut io, link, c, config, mut pool)
+                let done: Result<(), Error> = try run_link(mut io, mut link, c, config, mut pool)
                 drop_link(.Some(move link))
                 let .Err(err) = done else { return .Closed }
                 go_offline(mut io, c, err)
@@ -81,16 +81,16 @@ priv fn is_final(err: Error) -> bool {
 }
 
 /// Serves one connection. Succeeds when a stopping connection is finished.
-priv fn run_link(mut io: Io, link: Link, c: Conn, config: Config, mut pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn run_link(mut io: Io, mut link: Link, c: Conn, config: Config, mut pool: Pool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     start_io(mut io, link, config)?
-    defer { std.sys.Poll.deregister_fd(mut io.poll, link.fd.borrow()) ?? () }
+    defer { std.sys.Poll.deregister_fd(mut io.poll, link.wire.fd.borrow()) ?? () }
     receive(mut io, c)?
     loop {
         if io.new_info {
             io.new_info = false
             if config.discover_servers { pool_discover(mut pool, c.server_info().connect_urls) }
         }
-        if !io_turn(mut io, link.fd, c, .None)? { return }
+        if !io_turn(mut io, mut link.wire, c, .None)? { return }
     }
 }
 
@@ -128,7 +128,7 @@ priv fn go_offline(mut io: Io, c: Conn, reason: Error) {
 }
 
 /// Tries servers until one accepts, pausing after each round.
-priv fn find_link(mut io: Io, c: Conn, config: Config, mut pool: Pool) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn find_link(mut io: Io, c: Conn, config: Config, mut pool: Pool) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let tried: u64 = 0
     loop {
         tried += 1
@@ -138,7 +138,8 @@ priv fn find_link(mut io: Io, c: Conn, config: Config, mut pool: Pool) -> Link n
         }
         if gave_up(mut io, c, config) { fail .Closed }
         let server = pool_next(mut pool)
-        match move (try open_link(server, config)) {
+        let creds = c.state.with { mut st => st.creds.clone() }
+        match move (try open_link(server, Config { creds, ..config.clone() })) {
             .Ok(link) => {
                 pool_accepted(mut pool)
                 return link
@@ -228,7 +229,7 @@ priv fn start_io(mut io: Io, link: Link, config: Config) needs { std.sys.Poll, s
     io.next_ping = deadline_after(config.ping_interval)
     io.seen_pongs = 0
     io.unanswered = 0
-    try { std.sys.Poll.register_fd(mut io.poll, link.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))? } catch {
+    try { std.sys.Poll.register_fd(mut io.poll, link.wire.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))? } catch {
         err => fail io_error(err)
     }
 }
@@ -247,20 +248,20 @@ priv fn Io.wait(mut io: Io, limit: u64) needs { std.sys.Poll } fails { Error } {
 /// Closing a socket that still has unread data can destroy data on its way to the server. So a
 /// stopping connection sends everything, closes only its own direction, and reads until the server
 /// has taken it all and closes too.
-priv fn io_turn(mut io: Io, fd: std.os.Fd, c: Conn, max_wait: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn io_turn(mut io: Io, mut w: Wire, c: Conn, max_wait: Option<u64>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     keep_alive(mut io, c)?
-    let sent_all = if io.hung_up { true } else { send_queued(mut io, fd, c)? }
+    let sent_all = if io.hung_up { true } else { send_queued(mut io, mut w, c)? }
     let (stopping, renew) = c.state.with { mut st => (st.stopping, st.renew) }
     if renew && !stopping { fail .Disconnected }
     if stopping {
         if io.stop_by == std.u64.MAX { io.stop_by = deadline_after(io.close_timeout) }
         if expired(io.stop_by) { return false }
         if sent_all && !io.hung_up {
-            try { std.sys.Net.shutdown_write(fd)? } catch { err => fail io_error(err) }
-            io.hung_up = true
+            sent_all = wire_hang_up(mut w)?
+            io.hung_up = sent_all
         }
     }
-    watch_write(mut io, fd, !sent_all)?
+    watch_write(mut io, w.fd, !sent_all)?
     let until = std.num.min<u64>(io.next_ping, io.stop_by)
     let now = std.sys.Clock.now()
     let wait = if until > now { until - now } else { 0 }
@@ -271,8 +272,8 @@ priv fn io_turn(mut io: Io, fd: std.os.Fd, c: Conn, max_wait: Option<u64>) -> bo
         if ev.token.raw == SOCKET.raw && (ev.readable || ev.hangup || ev.error) { readable = true }
     }
     if !readable { return true }
-    if io.hung_up { return discard_ready(mut io, fd)? }
-    read_ready(mut io, fd, c)?
+    if io.hung_up { return discard_ready(mut io, w.fd)? }
+    read_ready(mut io, mut w, c)?
     true
 }
 
@@ -305,20 +306,17 @@ priv fn keep_alive(mut io: Io, c: Conn) needs { std.sys.Clock } fails { Error } 
 }
 
 /// Writes until everything queued is out (true) or the socket is full (false).
-priv fn send_queued(mut io: Io, fd: std.os.Fd, c: Conn) -> bool needs { std.sys.Net } fails { Error } {
+priv fn send_queued(mut io: Io, mut w: Wire, c: Conn) -> bool needs { std.sys.Net } fails { Error } {
     loop {
         if io.sent == io.out.len() {
             io.out.clear()
             io.sent = 0
             c.state.with { mut st => std.mem.swap(mut st.tx, mut io.out) }
-            if io.out.is_empty() { return true }
+            if io.out.is_empty() { return wire_flush(mut w)? }
             let _ = c.room.try_send(())
         }
-        let n: Option<u64> = try { .Some(std.sys.Net.send_from(fd, io.out, io.sent)?) } catch {
-            err => if err.kind is .WouldBlock { .None } else if err.is_interrupted() { .Some(0) } else { fail io_error(err) }
-        }
-        match n {
-            .Some(k) => io.sent += k,
+        match wire_send(mut w, io.out, io.sent)? {
+            .Some(n) => io.sent += n,
             .None => return false,
         }
     }
@@ -332,14 +330,12 @@ priv fn watch_write(mut io: Io, fd: std.os.Fd, on: bool) needs { std.sys.Poll } 
     io.watching_write = on
 }
 
-priv fn read_ready(mut io: Io, fd: std.os.Fd, c: Conn) needs { std.sys.Net } fails { Error } {
+priv fn read_ready(mut io: Io, mut w: Wire, c: Conn) needs { std.sys.Net } fails { Error } {
     for _ in 0..READS_PER_TURN {
-        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut io.rx, READ_CHUNK)?) } catch {
-            err => if err.kind is .WouldBlock || err.is_interrupted() { .None } else { fail io_error(err) }
-        }
+        let got = wire_recv(mut w, mut io.rx)?
         let .Some(n) = got else { return }
-        if n == 0 { fail .Io("server closed the connection") }
         receive(mut io, c)?
+        if n == 0 { fail .Io("server closed the connection") }
         if n < READ_CHUNK { return }
     }
 }

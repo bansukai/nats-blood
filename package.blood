@@ -1,8 +1,9 @@
 /// A core NATS client in pure Blood that tasks can share: publish, subscribe, queue groups, headers and
-/// request/reply over plain TCP.
+/// request/reply over TCP or TLS.
 Package {
     name: "nats"
     version: "0.1.0"
-    caps: [.Clock, .Net, .Random]
+    caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Scheduler]
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

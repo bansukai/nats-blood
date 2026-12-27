@@ -58,7 +58,7 @@ test "headers cannot inject lines" {
 
 test "connect escapes credentials and omits empty ones" {
     let out = std.bytes.Bytes.new()
-    encode_connect(mut out, Config { user: "a\"b", password: "p" }, Server {})
+    encode_connect(mut out, Config { user: "a\"b", password: "p" }, Server {}, false, "")?
     let s = out.to_str()?
     assert s.starts_with("CONNECT {") && s.ends_with("}\r\n")
     assert s.contains("\"user\":\"a\\\"b\"") && s.contains("\"pass\":\"p\"")
@@ -122,7 +122,7 @@ test "URLs" {
     let v6 = Server.from_url("nats://[::1]:5")?
     assert v6.host == "::1" && v6.port == 5
     assert Server.from_url("nats://h")?.port == 4222
-    for s in ["", "http://h", "tls://h", "nats://", "nats://h:0", "nats://h:70000", "nats://h/x", "nats://[::1", "nats://a b"] {
+    for s in ["", "http://h", "tls://", "nats://", "nats://h:0", "nats://h:70000", "nats://h/x", "nats://[::1", "nats://a b"] {
         assert (try Config.from_url(s)) is .Err(_)
     }
     let shown = std.text.show(c)

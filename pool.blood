@@ -79,8 +79,15 @@ priv fn pool_discover(mut p: Pool, addresses: Vec<str>) {
         for c in kept { if c.server.address() == address { known = true } }
         if known { continue }
         // An address we can't read is not worth ending the connection for.
-        if (try Server.from_url(address)) is .Ok(server) {
-            added.push(Candidate { server: server.clone(), failures: 0, refused: false, discovered: true })
+        if (try Server.from_url(address)) is .Ok(found) {
+            // Expect the same protection as from the server that told us. Certificates rarely
+            // name IP addresses, so check for the name we already trust.
+            let current = p.list[last].server
+            let server = Server { tls: current.tls, ..found.clone() }
+            if parse_ip(server.host) is .Some(_) {
+                server.tls_name = if current.tls_name.len() > 0 { current.tls_name.clone() } else { current.host.clone() }
+            }
+            added.push(Candidate { server, failures: 0, refused: false, discovered: true })
         }
     }
     for c in kept { added.push(c.clone()) }

@@ -50,10 +50,13 @@ pub struct ServerInfo {
     pub headers: bool = false,
     pub auth_required: bool = false,
     pub tls_required: bool = false,
+    pub tls_available: bool = false,
     /// Name of the cluster, if there is one.
     pub cluster: str = "",
     /// Addresses of other cluster members.
     pub connect_urls: Vec<str> = [],
+    /// Challenge to sign when logging in with an NKEY.
+    priv nonce: str = "",
     /// The server is about to shut down.
     @std.Json(rename: "ldm") pub lame_duck: bool = false,
 }
@@ -66,6 +69,9 @@ priv struct ConnectOptions {
     @std.Json(omit_empty) user: str = "",
     @std.Json(omit_empty) pass: str = "",
     @std.Json(omit_empty) auth_token: str = "",
+    @std.Json(omit_empty) jwt: str = "",
+    @std.Json(omit_empty) nkey: str = "",
+    @std.Json(omit_empty) sig: str = "",
     @std.Json(omit_empty) name: str = "",
     lang: str = "blood",
     version: str = "0.1.0",
@@ -153,16 +159,24 @@ priv fn keep_publishes(queued: std.bytes.Bytes, sent: u64, mut out: std.bytes.By
     }
 }
 
-priv fn encode_connect(mut out: std.bytes.Bytes, config: Config, server: Server) {
-    let own = server.user.len() > 0 || server.token.len() > 0
+/// `sig` answers the server's challenge if `config` has an NKEY.
+priv fn encode_connect(mut out: std.bytes.Bytes, config: Config, server: Server, encrypted: bool, sig: str) fails { Error } {
+    let options = ConnectOptions { tls_required: encrypted, name: config.name.clone(), echo: config.echo }
+    if server.user.len() > 0 || server.token.len() > 0 {
+        options.user = server.user.clone()
+        options.pass = server.password.clone()
+        options.auth_token = server.token.clone()
+    } else if config.creds is .Some(creds) {
+        options.jwt = creds.jwt.clone()
+        if creds.jwt.len() == 0 { options.nkey = creds.public_key()? }
+        options.sig = sig.clone()
+    } else {
+        options.user = config.user.clone()
+        options.pass = config.password.clone()
+        options.auth_token = config.token.clone()
+    }
     out.push_str("CONNECT ")
-    out.push_str(std.json.encode(ConnectOptions {
-        user: if own { server.user.clone() } else { config.user.clone() },
-        pass: if own { server.password.clone() } else { config.password.clone() },
-        auth_token: if own { server.token.clone() } else { config.token.clone() },
-        name: config.name.clone(),
-        echo: config.echo,
-    }))
+    out.push_str(std.json.encode(options))
     out.push_str("\r\n")
 }
 

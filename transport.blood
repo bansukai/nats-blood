@@ -1,7 +1,6 @@
-/// Deadline-bound I/O on a non-blocking TCP socket.
+/// Time limits and connecting.
 namespace nats
 
-priv const READ_CHUNK: u64 = 65_536
 /// Longest single wait, so a cancelled task notices promptly.
 priv const POLL_SLICE_NS: u64 = 100_000_000
 
@@ -84,29 +83,3 @@ priv fn wait_ready(fd: std.os.Fd, want: std.sys.InterestFlag, deadline: u64, wha
     }
 }
 
-/// Reads at least one byte. Data that has already arrived is read even if the deadline has passed.
-priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    while true {
-        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut into, READ_CHUNK)?) } catch {
-            err => if err.kind is .WouldBlock || err.is_interrupted() { .None } else { fail io_error(err) }
-        }
-        if got is .Some(n) {
-            if n == 0 { fail Error.Io("server closed the connection") }
-            return
-        }
-        wait_ready(fd, .Readable, deadline, "read timed out")?
-    }
-}
-
-priv fn write_all(fd: std.os.Fd, data: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    let at: u64 = 0
-    while at < data.len() {
-        let sent: Option<u64> = try { .Some(std.sys.Net.send_from(fd, data, at)?) } catch {
-            err => if err.kind is .WouldBlock || err.is_interrupted() { .None } else { fail io_error(err) }
-        }
-        match sent {
-            .Some(n) => at += n,
-            .None => wait_ready(fd, .Writable, deadline, "write timed out")?,
-        }
-    }
-}

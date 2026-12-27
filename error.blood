@@ -24,6 +24,8 @@ pub enum Error {
     NoResponders,
     /// The subscription has ended and has no messages left.
     SubscriptionEnded,
+    /// TLS failed, for example because the server's certificate is not trusted.
+    Tls(str),
     /// The connection to the server was lost. Unless reconnecting is off, it may come back.
     Disconnected,
     /// The server stopped answering PINGs.

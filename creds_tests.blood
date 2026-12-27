@@ -1,0 +1,32 @@
+/// Expected values come from NATS's Go library, for a key made of the bytes 0 to 31.
+namespace nats
+
+priv const SEED: str = "SUAAAAICAMCAKBQHBAEQUCYMBUHA6EARCIJRIFIWC4MBSGQ3DQOR4H776Y"
+
+test "NKEY public keys and signatures" {
+    let c = Creds.from_seed(" $SEED\n")?
+    assert c.public_key()? == "UAB2CB576PHBBPQ5ODORRZ2LYCMWPZGWGCN2KDK7DXOIMZASKUY3RLKK"
+    assert sign_nonce(c, "nonce")? == "-HTq4d6DDHVNb8MsTRAZtSIa0vXA_yuZblwTA7JT5wYzmKBxJ2wpYfjHh7hcptZlidbVw_6ZLyubjm_yDk-OCQ"
+    assert (try sign_nonce(c, "")) is .Err(.Unsupported(_))
+    assert !std.text.show(c).contains("SUAAA")
+}
+
+test "bad seeds are refused" {
+    let account = "SAAAAAICAMCAKBQHBAEQUCYMBUHA6EARCIJRIFIWC4MBSGQ3DQOR4HYMHI"
+    for s in ["", "SU", account, SEED.replace("SUAAAA", "SUAAAB"), "not base32!"] {
+        assert (try Creds.from_seed(s)) is .Err(.Config(_))
+    }
+}
+
+test "creds files" {
+    let jwt = "-----BEGIN NATS USER JWT-----\nabc.def.ghi\n------END NATS USER JWT------\n\n"
+    let key = "****** IMPORTANT ******\n-----BEGIN USER NKEY SEED-----\r\n$SEED\r\n------END USER NKEY SEED------\n"
+    let c = Creds.parse("$jwt$key")?
+    let out = std.bytes.Bytes.new()
+    encode_connect(mut out, Config { creds: .Some(c.clone()), user: "ignored" }, Server {}, true, "signed")?
+    let line = out.to_str()?
+    assert line.contains("\"jwt\":\"abc.def.ghi\"") && line.contains("\"sig\":\"signed\"") && line.contains("\"tls_required\":true")
+    assert !line.contains("nkey") && !line.contains("ignored") && !line.contains(SEED)
+    assert (try Creds.parse(jwt)) is .Err(.Config(_))
+    assert (try Creds.parse(key)) is .Err(.Config(_))
+}

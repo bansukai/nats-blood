@@ -4,7 +4,7 @@ namespace nats
 priv const HELLO: str = "INFO {\"version\":\"test\",\"max_payload\":64,\"headers\":true}\r\nPONG\r\n"
 
 priv layer SimNet = {
-    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed,
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty,
 }
 
 /// Everything the server's end has received.
@@ -17,14 +17,14 @@ priv fn received(far: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.Io
 }
 
 /// Connects to a server that has already sent `greeting`, and passes the pieces to `body`.
-priv fn with_sim(greeting: str, config: Config, body: (Conn, mut Io, std.os.Fd, std.os.Fd) -> () from { body } fails E)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError, E } {
+priv fn with_sim(greeting: str, config: Config, body: (Conn, mut Io, mut Wire, std.os.Fd) -> () from { body } fails E)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, std.sys.IoError, E } {
     let (near, far) = std.sim.SimNet.pair()?
     defer std.sys.Net.close_quiet(move far)
-    let link = Link { fd: move near, server: "sim:1", info: ServerInfo {}, rx: std.bytes.Bytes.new(), rx_pos: 0 }
+    let link = Link { wire: new_wire(move near), server: "sim:1", info: ServerInfo {}, rx: std.bytes.Bytes.new(), rx_pos: 0 }
     defer drop_link(.Some(move link))
     std.sys.Net.send(far, greeting)?
-    let hello = handshake(link.fd, config, Server {}, deadline_after(std.time.seconds(1)))?
+    let hello = handshake(mut link.wire, config, Server {}, deadline_after(std.time.seconds(1)))?
     link.info = hello.info
     link.rx = hello.rx
     link.rx_pos = hello.rx_pos
@@ -35,20 +35,21 @@ priv fn with_sim(greeting: str, config: Config, body: (Conn, mut Io, std.os.Fd, 
     defer { std.sys.Poll.close(mut io.poll) ?? () }
     start_io(mut io, link, config)?
     receive(mut io, c)?
-    body(c, mut io, link.fd, far)?
+    body(c, mut io, mut link.wire, far)?
 }
 
-priv fn turn(mut io: Io, near: std.os.Fd, c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    io_turn(mut io, near, c, .Some(1_000_000))?
+priv fn turn(mut io: Io, mut near: Wire, c: Conn) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    io_turn(mut io, mut near, c, .Some(1_000_000))?
 }
 
-priv fn refusal(greeting: str) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+priv fn refusal(greeting: str) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError } {
     let (near, far) = std.sim.SimNet.pair()?
-    defer std.sys.Net.close_quiet(move near)
+    let w = new_wire(move near)
+    defer close_wire(move w)
     defer std.sys.Net.close_quiet(move far)
     std.sys.Net.send(far, greeting)?
     try {
-        let _ = handshake(near, Config {}, Server {}, deadline_after(std.time.seconds(1)))?
+        let _ = handshake(mut w, Config {}, Server {}, deadline_after(std.time.seconds(1)))?
         .None
     } catch { err => .Some(err) }
 }
@@ -68,7 +69,8 @@ test "refused logins" {
     provide { SimNet } {
         assert refusal("INFO {}\r\n-ERR 'Authorization Violation'\r\n")? == .Some(.Auth("Authorization Violation"))
         assert refusal("INFO {}\r\n-ERR 'maximum connections exceeded'\r\n")? is .Some(.Server(_))
-        assert refusal("INFO {\"tls_required\":true}\r\n")? is .Some(.Unsupported(_))
+        // Data that arrives before encryption starts can't be trusted.
+        assert refusal("INFO {\"tls_required\":true}\r\nPONG\r\n")? is .Some(.Protocol(_))
         assert refusal("PING\r\n")? is .Some(.Protocol(_))
         assert refusal("INFO {}\r\n")? is .Some(.Timeout(_))
     }
@@ -76,25 +78,25 @@ test "refused logins" {
 
 test "messages reach their own subscription, even split across reads" {
     provide { SimNet } {
-        with_sim(HELLO, Config {}) { c, mut io, near, far => {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
             let _ = received(far)?
             let a = c.subscribe("a")?
             defer c.unsubscribe(move a)
             let b = c.subscribe("b.*", SubscribeOptions { queue: "q" })?
             defer c.unsubscribe(move b)
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             let (sa, sb) = (sid_of(a.key), sid_of(b.key))
             assert received(far)? == "SUB a $sa\r\nSUB b.* q $sb\r\n"
             std.sys.Net.send(far, "MSG a $sa 1\r\n1\r\nPING\r\nMSG zz 99 1\r\nx\r\nMSG b.c $sb 5\r\nhe")?
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             let .Some(first) = a.try_next() else { assert false; return }
             assert first.text()? == "1"
             assert b.try_next() is .None
             std.sys.Net.send(far, "llo\r\n")?
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             let .Some(second) = b.try_next() else { assert false; return }
             assert second.text()? == "hello"
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             assert received(far)? == "PONG\r\n"
             assert c.stats().in_msgs == 3
         } }?
@@ -103,7 +105,7 @@ test "messages reach their own subscription, even split across reads" {
 
 test "a full subscription drops messages, counts them and reports it once" {
     provide { SimNet } {
-        with_sim(HELLO, Config {}) { c, mut io, near, far => {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
             let few = c.subscribe("few", SubscribeOptions { max_pending_msgs: 1 })?
             defer c.unsubscribe(move few)
             let small = c.subscribe("small", SubscribeOptions { max_pending_bytes: 3 })?
@@ -111,7 +113,7 @@ test "a full subscription drops messages, counts them and reports it once" {
             let (f, s) = (sid_of(few.key), sid_of(small.key))
             for _ in 0..3 { std.sys.Net.send(far, "MSG few $f 1\r\nx\r\n")? }
             for _ in 0..2 { std.sys.Net.send(far, "MSG small $s 2\r\nxx\r\n")? }
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             assert few.len() == 1 && few.dropped() == 2
             assert small.len() == 1 && small.dropped() == 1
             assert c.try_next_event() == .Some(.SlowConsumer { subject: "few" })
@@ -120,7 +122,7 @@ test "a full subscription drops messages, counts them and reports it once" {
             // Reading makes room again.
             assert small.try_next() is .Some(_)
             std.sys.Net.send(far, "MSG small $s 3\r\nyyy\r\n")?
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             assert small.len() == 1 && small.dropped() == 1
         } }?
     }
@@ -128,13 +130,13 @@ test "a full subscription drops messages, counts them and reports it once" {
 
 test "a message limit ends the subscription" {
     provide { SimNet } {
-        with_sim(HELLO, Config {}) { c, mut io, near, far => {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
             let _ = received(far)?
             let sub = c.subscribe("a", SubscribeOptions { max_msgs: 2 })?
             defer c.unsubscribe(move sub)
             let sid = sid_of(sub.key)
             for _ in 0..3 { std.sys.Net.send(far, "MSG a $sid 1\r\nx\r\n")? }
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             assert received(far)? == "SUB a $sid\r\nUNSUB $sid 2\r\n"
             assert sub.next() is .Some(_)
             assert sub.next_timeout(std.time.seconds(0))?.subject == "a"
@@ -146,7 +148,7 @@ test "a message limit ends the subscription" {
 
 test "bad publishes queue nothing" {
     provide { SimNet } {
-        with_sim(HELLO, Config {}) { c, mut io, near, far => {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
             let _ = received(far)?
             let big: Vec<u8> = Vec.filled(65, 0)
             assert (try c.publish("a", big)) == .Err(.PayloadTooLarge { size: 65, max: 64 })
@@ -154,7 +156,7 @@ test "bad publishes queue nothing" {
             assert (try c.publish("a", "", PublishOptions { reply: "b c" })) is .Err(.Invalid(_))
             assert (try c.publish("a", "", PublishOptions { headers: [Header { name: "k", value: "\n" }] })) is .Err(.Invalid(_))
             c.publish("a", "ok")?
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             assert received(far)? == "PUB a 2\r\nok\r\n"
             assert c.stats().out_msgs == 1
         } }?
@@ -163,59 +165,59 @@ test "bad publishes queue nothing" {
 
 test "minor server errors become events, others end the connection" {
     provide { SimNet } {
-        with_sim(HELLO, Config {}) { c, mut io, near, far => {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
             std.sys.Net.send(far, "-ERR 'Permissions Violation for Publish to \"a\"'\r\nINFO {\"ldm\":true}\r\n")?
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             assert c.try_next_event() is .Some(.ServerError(_))
             assert c.try_next_event() == .Some(.LameDuck)
             assert c.status() == .Connected
             std.sys.Net.send(far, "-ERR 'Slow Consumer'\r\n")?
-            assert (try turn(mut io, near, c)) == .Err(.Server("Slow Consumer"))
+            assert (try turn(mut io, mut near, c)) == .Err(.Server("Slow Consumer"))
         } }?
     }
 }
 
 test "a silent server is noticed, but busy flushing is not mistaken for one" {
     provide { SimNet } {
-        with_sim(HELLO, Config { ping_interval: std.time.seconds(10) }) { c, mut io, near, far => {
+        with_sim(HELLO, Config { ping_interval: std.time.seconds(10) }) { c, mut io, mut near, far => {
             let _ = received(far)?
             // Many PINGs in flight when the check runs, all still to be answered.
             for _ in 0..5 { assert (try c.flush(std.time.seconds(0))) is .Err(.Timeout(_)) }
             std.sys.Clock.sleep(std.time.seconds(11))
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             std.sys.Net.send(far, "PONG\r\n")?
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             std.sys.Clock.sleep(std.time.seconds(11))
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             std.sys.Clock.sleep(std.time.seconds(11))
-            let _ = turn(mut io, near, c)?
+            let _ = turn(mut io, mut near, c)?
             std.sys.Clock.sleep(std.time.seconds(11))
-            assert (try turn(mut io, near, c)) == .Err(.Stale)
+            assert (try turn(mut io, mut near, c)) == .Err(.Stale)
         } }?
     }
 }
 
 test "stopping sends everything, then waits for the server to hang up" {
     provide { SimNet } {
-        with_sim(HELLO, Config { close_timeout: std.time.seconds(3) }) { c, mut io, near, far => {
+        with_sim(HELLO, Config { close_timeout: std.time.seconds(3) }) { c, mut io, mut near, far => {
             let _ = received(far)?
             c.publish("a", "bye")?
             c.state.with { mut st => st.stopping = true }
-            assert turn(mut io, near, c)?
+            assert turn(mut io, mut near, c)?
             assert received(far)? == "PUB a 3\r\nbye\r\n"
             assert (try c.publish("a", "late")) == .Err(.Closed)
             // More messages may still arrive; they are ignored.
             std.sys.Net.send(far, "MSG a 1 1\r\nx\r\n")?
-            assert turn(mut io, near, c)?
+            assert turn(mut io, mut near, c)?
             std.sys.Net.shutdown_write(far)?
-            assert !turn(mut io, near, c)?
+            assert !turn(mut io, mut near, c)?
         } }?
         // A server that never hangs up can't hold the program open.
-        with_sim(HELLO, Config { close_timeout: std.time.seconds(3) }) { c, mut io, near, _far => {
+        with_sim(HELLO, Config { close_timeout: std.time.seconds(3) }) { c, mut io, mut near, _far => {
             c.state.with { mut st => st.stopping = true }
-            assert turn(mut io, near, c)?
+            assert turn(mut io, mut near, c)?
             std.sys.Clock.sleep(std.time.seconds(4))
-            assert !turn(mut io, near, c)?
+            assert !turn(mut io, mut near, c)?
         } }?
     }
 }
