@@ -1,0 +1,617 @@
+/// Object stores: buckets of files of any size, kept in streams as chunks.
+namespace nats
+
+/// Publishes of chunks under way at once.
+priv const UPLOAD_WINDOW: u64 = 32
+
+/// Settings of a bucket.
+pub struct ObjectStoreConfig {
+    pub bucket: str,
+    pub description: str = "",
+    /// Delete objects after this long; zero keeps them.
+    pub ttl: std.time.Duration = std.time.seconds(0),
+    /// Limit for everything together; -1 for none.
+    pub max_bytes: i64 = -1,
+    pub storage: Storage = .File,
+    pub replicas: u64 = 1,
+    pub compression: Compression = .None,
+    pub placement: Option<Placement> = .None,
+    pub metadata: Map<str, str> = Map.new(),
+}
+
+/// An open bucket. Tasks can share it.
+pub struct ObjectStore {
+    priv js: view JetStream,
+    priv bucket: str,
+}
+
+/// What to know about an object besides its data.
+@derive(Show)
+pub struct ObjectMeta {
+    pub name: str,
+    pub description: str = "",
+    pub headers: Vec<Header> = [],
+    pub metadata: Map<str, str> = Map.new(),
+    /// Bytes per message; must fit the server's message size limit.
+    pub chunk_size: u64 = 131_072,
+}
+
+/// Points to another object, or to a whole bucket if `name` is empty.
+@derive(Eq, Show)
+pub struct ObjectLink {
+    pub bucket: str,
+    pub name: str,
+}
+
+@derive(Show)
+pub struct ObjectInfo {
+    pub meta: ObjectMeta,
+    pub bucket: str,
+    /// Changes whenever the data is replaced.
+    pub id: str,
+    pub size: u64,
+    pub chunks: u64,
+    pub modified: std.time.Timestamp,
+    /// `SHA-256=` and the hash in base64.
+    pub digest: str,
+    pub deleted: bool,
+    pub link: Option<ObjectLink>,
+}
+
+// JSON, in the form other NATS clients use.
+
+priv fn headers_json(headers: Vec<Header>) -> str {
+    let names: Vec<str> = []
+    for h in headers { if !names.contains(h.name) { names.push(h.name.clone()) } }
+    let o = json_out()
+    for name in names { put_strs(mut o, name, [h.value.clone() for h in headers if h.name == name]) }
+    json_end(o)
+}
+
+priv fn read_headers(n: std.json.DocNode) -> Vec<Header> {
+    let out: Vec<Header> = []
+    if n.get("headers") is .Some(m) && m.is_object() {
+        let it = m.fields()
+        while it.next(m) is .Some(f) {
+            for i in 0..f.value.len() {
+                if f.value.at(i) is .Some(v) { out.push(Header { name: f.key_str(), value: v.as_str() ?? "" }) }
+            }
+        }
+    }
+    out
+}
+
+priv fn object_json(i: ObjectInfo) -> str {
+    let o = json_out()
+    put_raw(mut o, "name", quote(i.meta.name))
+    put_str(mut o, "description", i.meta.description)
+    if i.meta.headers.len() > 0 { put_raw(mut o, "headers", headers_json(i.meta.headers)) }
+    put_map(mut o, "metadata", i.meta.metadata)
+    let options = json_out()
+    if i.link is .Some(link) {
+        let l = json_out()
+        put_raw(mut l, "bucket", quote(link.bucket))
+        put_str(mut l, "name", link.name)
+        put_raw(mut options, "link", json_end(l))
+    } else {
+        put_u64(mut options, "max_chunk_size", i.meta.chunk_size)
+    }
+    put_raw(mut o, "options", json_end(options))
+    put_raw(mut o, "bucket", quote(i.bucket))
+    put_raw(mut o, "nuid", quote(i.id))
+    put_raw(mut o, "size", "${i.size}")
+    // The time of the message counts, but other clients expect the field.
+    put_raw(mut o, "mtime", quote("0001-01-01T00:00:00Z"))
+    put_raw(mut o, "chunks", "${i.chunks}")
+    put_str(mut o, "digest", i.digest)
+    put_bool(mut o, "deleted", i.deleted)
+    json_end(o)
+}
+
+priv fn read_object(text: [u8], modified: std.time.Timestamp) -> ObjectInfo fails { Error } {
+    let doc = parse_json(text)?
+    let n = doc.root()
+    let info = ObjectInfo {
+        meta: ObjectMeta { name: get_str(n, "name"), description: get_str(n, "description"), headers: read_headers(n), metadata: get_map(n, "metadata") },
+        bucket: get_str(n, "bucket"),
+        id: get_str(n, "nuid"),
+        size: get_u64(n, "size"),
+        chunks: get_u64(n, "chunks"),
+        modified,
+        digest: get_str(n, "digest"),
+        deleted: get_bool(n, "deleted"),
+        link: .None,
+    }
+    if n.get("options") is .Some(o) {
+        let size = get_u64(o, "max_chunk_size")
+        if size > 0 { info.meta.chunk_size = size }
+        if o.get("link") is .Some(l) && l.is_object() { info.link = .Some(ObjectLink { bucket: get_str(l, "bucket"), name: get_str(l, "name") }) }
+    }
+    info
+}
+
+// Buckets
+
+priv fn object_stream(c: ObjectStoreConfig) -> StreamConfig fails { Error } {
+    check_bucket(c.bucket)?
+    StreamConfig {
+        name: "OBJ_${c.bucket}",
+        description: c.description.clone(),
+        subjects: ["$$O.${c.bucket}.C.>", "$$O.${c.bucket}.M.>"],
+        max_age: c.ttl,
+        max_bytes: c.max_bytes,
+        storage: c.storage,
+        replicas: c.replicas,
+        compression: c.compression,
+        placement: c.placement.clone(),
+        discard: .New,
+        allow_rollup: true,
+        allow_direct: true,
+        metadata: c.metadata.clone(),
+    }
+}
+
+/// Creates a bucket. Succeeds if it already exists with the same settings.
+pub fn JetStream.create_object_store(js: JetStream, config: ObjectStoreConfig) -> ObjectStore from { js } fails { Error } {
+    let _ = js.create_stream(object_stream(config)?)?
+    ObjectStore { js, bucket: config.bucket.clone() }
+}
+
+pub fn JetStream.update_object_store(js: JetStream, config: ObjectStoreConfig) -> ObjectStore from { js } fails { Error } {
+    let _ = js.update_stream(object_stream(config)?)?
+    ObjectStore { js, bucket: config.bucket.clone() }
+}
+
+pub fn JetStream.create_or_update_object_store(js: JetStream, config: ObjectStoreConfig) -> ObjectStore from { js } fails { Error } {
+    let _ = js.create_or_update_stream(object_stream(config)?)?
+    ObjectStore { js, bucket: config.bucket.clone() }
+}
+
+/// Opens an existing bucket.
+pub fn JetStream.object_store(js: JetStream, bucket: str) -> ObjectStore from { js } fails { Error } {
+    check_bucket(bucket)?
+    let _ = js.stream_info("OBJ_$bucket")?
+    ObjectStore { js, bucket: bucket.clone() }
+}
+
+/// Deletes a bucket with everything in it.
+pub fn JetStream.delete_object_store(js: JetStream, bucket: str) fails { Error } {
+    check_bucket(bucket)?
+    js.delete_stream("OBJ_$bucket")?
+}
+
+pub fn JetStream.object_store_names(js: JetStream) -> Vec<str> fails { Error } {
+    [name[4..].clone() for name in js.stream_names("$$O.*.C.>")? if name.starts_with("OBJ_")]
+}
+
+pub struct ObjectStoreStatus {
+    pub bucket: str,
+    pub description: str,
+    pub bytes: u64,
+    pub ttl: std.time.Duration,
+    pub sealed: bool,
+    /// Everything about the stream behind the bucket.
+    pub stream: StreamInfo,
+}
+
+priv fn object_status(move info: StreamInfo) -> ObjectStoreStatus {
+    ObjectStoreStatus {
+        bucket: info.config.name[4..].clone(),
+        description: info.config.description.clone(),
+        bytes: info.state.bytes,
+        ttl: info.config.max_age,
+        sealed: info.config.sealed,
+        stream: move info,
+    }
+}
+
+pub fn JetStream.object_stores(js: JetStream) -> Vec<ObjectStoreStatus> fails { Error } {
+    [object_status(info.clone()) for info in js.streams("$$O.*.C.>")? if info.config.name.starts_with("OBJ_")]
+}
+
+pub fn ObjectStore.status(s: ObjectStore) -> ObjectStoreStatus fails { Error } { object_status(s.js.stream_info("OBJ_${s.bucket}")?) }
+
+pub fn ObjectStore.bucket(s: ObjectStore) -> str { s.bucket.clone() }
+
+/// Forbids any further change to the bucket, forever.
+pub fn ObjectStore.seal(s: ObjectStore) fails { Error } {
+    let config = s.js.stream_info("OBJ_${s.bucket}")?.config
+    config.sealed = true
+    let _ = s.js.update_stream(config)?
+}
+
+// Descriptions of objects
+
+/// Object names may have any characters, so they are encoded in subjects.
+priv fn meta_subject(bucket: str, name: str) -> str { "$$O.$bucket.M.${std.enc.base64_str(name, .Url)}" }
+
+priv fn chunk_subject(bucket: str, id: str) -> str { "$$O.$bucket.C.$id" }
+
+priv fn find_object(js: JetStream, bucket: str, name: str) -> Option<ObjectInfo> fails { Error } {
+    if name.len() == 0 { fail .Invalid("object name is empty") }
+    match move (try js.get_msg("OBJ_$bucket", .LastOf(meta_subject(bucket, name)), true)) {
+        .Ok(m) => .Some(read_object(m.payload, m.time)?),
+        .Err(err) => {
+            if err is .Api { err_code: 10037, .. } { return .None }
+            fail err
+        }
+    }
+}
+
+priv fn need_object(js: JetStream, bucket: str, name: str) -> ObjectInfo fails { Error } {
+    let .Some(info) = find_object(js, bucket, name)? else { fail no_object() }
+    if info.deleted { fail no_object() }
+    info
+}
+
+priv fn no_object() -> Error { .Api { code: 404, err_code: 10037, description: "object not found" } }
+
+/// Describes an object. Fails if there is none, with an error for which [[Error.is_not_found]] is
+/// true. With `deleted`, also describes one that was deleted.
+pub fn ObjectStore.info(s: ObjectStore, name: str, deleted: bool = false) -> ObjectInfo fails { Error } {
+    if !deleted { return need_object(s.js, s.bucket, name)? }
+    let .Some(info) = find_object(s.js, s.bucket, name)? else { fail no_object() }
+    info
+}
+
+/// Replaces what the store says about an object. Returns when that happened.
+priv fn save_object(js: JetStream, info: ObjectInfo) needs { std.sys.Clock } fails { Error } {
+    let options = StoreOptions { headers: [Header { name: "Nats-Rollup", value: "sub" }] }
+    let _ = js.publish(meta_subject(info.bucket, info.meta.name), object_json(info), options)?
+}
+
+priv fn purge_chunks(js: JetStream, bucket: str, id: str) fails { Error } {
+    let _ = js.purge_stream("OBJ_$bucket", PurgeOptions { subject: chunk_subject(bucket, id) })?
+}
+
+/// Deletes an object.
+pub fn ObjectStore.delete(s: ObjectStore, name: str) needs { std.sys.Clock } fails { Error } {
+    let info = s.info(name, true)?
+    info.deleted = true
+    info.size = 0
+    info.chunks = 0
+    info.digest = ""
+    save_object(s.js, info)?
+    purge_chunks(s.js, s.bucket, info.id)?
+}
+
+/// Changes name, description, headers and metadata of an object, not its data.
+pub fn ObjectStore.update_meta(s: ObjectStore, name: str, meta: ObjectMeta) needs { std.sys.Clock } fails { Error } {
+    let info = s.info(name)?
+    if meta.name != name { check_free(s, meta.name, false)? }
+    let chunk_size = info.meta.chunk_size
+    info.meta = ObjectMeta { chunk_size, name: meta.name.clone(), description: meta.description.clone(), headers: meta.headers.clone(), metadata: meta.metadata.clone() }
+    save_object(s.js, info)?
+    if meta.name != name { let _ = s.js.purge_stream("OBJ_${s.bucket}", PurgeOptions { subject: meta_subject(s.bucket, name) })? }
+}
+
+/// Fails if there is an object with this name.
+priv fn check_free(s: ObjectStore, name: str, links_too: bool) fails { Error } {
+    if find_object(s.js, s.bucket, name)? is .Some(old) {
+        if !old.deleted && !(links_too && old.link.is_some()) { fail .Invalid("there is already an object with this name") }
+    }
+}
+
+/// Adds an object that stands for another one, perhaps in another bucket. Replaces older links.
+pub fn ObjectStore.add_link(s: ObjectStore, name: str, target: ObjectInfo) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
+    if target.deleted { fail .Invalid("can't link to a deleted object") }
+    if target.link.is_some() { fail .Invalid("can't link to a link") }
+    save_link(s, name, ObjectLink { bucket: target.bucket.clone(), name: target.meta.name.clone() })?
+}
+
+/// Adds an object that stands for a whole bucket.
+pub fn ObjectStore.add_bucket_link(s: ObjectStore, name: str, target: ObjectStore) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
+    save_link(s, name, ObjectLink { bucket: target.bucket.clone(), name: "" })?
+}
+
+priv fn save_link(s: ObjectStore, name: str, link: ObjectLink) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
+    check_free(s, name, true)?
+    let info = new_object(s, ObjectMeta { name: name.clone() })
+    info.link = .Some(link.clone())
+    save_object(s.js, info)?
+    info
+}
+
+priv fn new_object(s: ObjectStore, meta: ObjectMeta) -> ObjectInfo needs { std.sys.Clock } {
+    ObjectInfo {
+        meta: meta.clone(),
+        bucket: s.bucket.clone(),
+        id: unique_name(s.js),
+        size: 0,
+        chunks: 0,
+        modified: std.sys.Clock.wall(),
+        digest: "",
+        deleted: false,
+        link: .None,
+    }
+}
+
+// Writing
+
+/// An object being written piece by piece. End it with [[Upload.finish]] or [[Upload.abort]].
+pub struct Upload {
+    priv js: view JetStream,
+    priv info: ObjectInfo,
+    /// The data this replaces.
+    priv old: str,
+    priv hash: std.crypto.Sha256,
+    priv part: std.bytes.Bytes,
+    priv pending: Vec<PendingRequest>,
+}
+
+/// Begins to write an object. It appears, or replaces an older one, only when finished.
+pub fn ObjectStore.start_put(s: ObjectStore, meta: ObjectMeta) -> Upload from { s } needs { std.sys.Clock } fails { Error } {
+    if meta.chunk_size == 0 { fail .Invalid("chunk_size must be at least 1") }
+    let old: str = ""
+    if find_object(s.js, s.bucket, meta.name)? is .Some(info) { if !info.deleted { old = info.id.clone() } }
+    Upload { js: s.js, info: new_object(s, meta), old, hash: std.crypto.Sha256.new(), part: std.bytes.Bytes.new(), pending: [] }
+}
+
+/// Adds data. If this fails, abort the upload.
+pub fn Upload.write(mut u: Upload, data: [u8]) fails { Error } {
+    let size = u.info.meta.chunk_size
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min<u64>(data.len(), at + (size - u.part.len()))
+        u.part.push_bytes(data[at..end])
+        at = end
+        if u.part.len() == size { send_part(mut u)? }
+    }
+}
+
+priv fn send_part(mut u: Upload) fails { Error } {
+    if u.pending.len() >= UPLOAD_WINDOW { let _ = u.js.finish_publishes(std.mem.replace(mut u.pending, []))? }
+    u.hash.update(u.part)
+    let started = u.js.start_publish(chunk_subject(u.info.bucket, u.info.id), u.part)?
+    u.pending.push(move started)
+    u.info.size += u.part.len()
+    u.info.chunks += 1
+    u.part.clear()
+}
+
+/// Makes the object visible.
+pub fn Upload.finish(move u: Upload) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
+    if finish_parts(mut u) is .Some(err) {
+        u.abort()
+        fail err
+    }
+    let Upload { js, info, old, pending, .. } = move u
+    js.abandon_publishes(move pending)
+    // Nobody can reach the old data any more, so it is only wasted space if this fails.
+    if old.len() > 0 { if (try purge_chunks(js, info.bucket, old)) is .Err(_) { return info } }
+    info
+}
+
+priv fn finish_parts(mut u: Upload) -> Option<Error> needs { std.sys.Clock } {
+    let outcome: Result<(), Error> = try {
+        if u.part.len() > 0 { send_part(mut u)? }
+        let _ = u.js.finish_publishes(std.mem.replace(mut u.pending, []))?
+        u.info.digest = "SHA-256=${std.enc.base64_str(u.hash.finish(), .Url)}"
+        save_object(u.js, u.info)?
+    }
+    outcome.err()
+}
+
+/// Gives up, leaving an older object with this name as it was.
+pub fn Upload.abort(move u: Upload) {
+    let Upload { js, info, pending, .. } = move u
+    js.abandon_publishes(move pending)
+    if (try purge_chunks(js, info.bucket, info.id)) is .Err(_) { return }
+}
+
+/// Stores an object, replacing an older one with this name.
+pub fn ObjectStore.put(s: ObjectStore, name: str, data: [u8]) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
+    let u = s.start_put(ObjectMeta { name: name.clone() })?
+    let written = try u.write(data)
+    if written is .Err(err) {
+        u.abort()
+        fail err.clone()
+    }
+    u.finish()?
+}
+
+/// What went wrong while copying between a store and a file.
+priv enum CopyFault { Store(Error), File(std.sys.IoError) }
+
+/// Stores a file under `name`, without reading all of it into memory.
+pub fn ObjectStore.put_file(s: ObjectStore, name: str, path: str) -> ObjectInfo needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let u = s.start_put(ObjectMeta { name: name.clone() })?
+    match copy_in(mut u, path) {
+        .None => u.finish()?,
+        .Some(.Store(err)) => {
+            u.abort()
+            fail err.clone()
+        }
+        .Some(.File(err)) => {
+            u.abort()
+            fail err.clone()
+        }
+    }
+}
+
+priv fn copy_in(mut u: Upload, path: str) -> Option<CopyFault> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { err => return .Some(.File(err)) }
+    let fault: Option<CopyFault> = .None
+    let part = std.bytes.Bytes.new()
+    while fault is .None {
+        part.clear()
+        match (try std.sys.Fs.read_some(fd, mut part)) {
+            .Ok(0) => break,
+            .Ok(_) => if (try u.write(part)) is .Err(err) { fault = .Some(.Store(err.clone())) },
+            .Err(err) => fault = .Some(.File(err.clone())),
+        }
+    }
+    if (try std.sys.Fs.close(move fd)) is .Err(err) && fault is .None { fault = .Some(.File(err.clone())) }
+    fault
+}
+
+// Reading
+
+/// An object being read piece by piece. Finish with [[Download.stop]].
+pub struct Download {
+    priv js: view JetStream,
+    priv info: ObjectInfo,
+    priv reader: Ordered,
+    priv hash: std.crypto.Sha256,
+    priv chunks: u64,
+    priv size: u64,
+}
+
+/// Begins to read an object, following links.
+pub fn ObjectStore.open(s: ObjectStore, name: str) -> Download from { s } fails { Error } {
+    let info = need_object(s.js, s.bucket, name)?
+    for _ in 0..8 {
+        let .Some(link) = info.link else { break }
+        if link.name.len() == 0 { fail .Invalid("this links to a bucket, which can't be read") }
+        let next = need_object(s.js, link.bucket, link.name)?
+        info = next
+    }
+    if info.link.is_some() { fail .Invalid("too many links") }
+    let options = OrderedOptions { filter_subjects: [chunk_subject(info.bucket, info.id)], max_messages: UPLOAD_WINDOW }
+    let stream = "OBJ_${info.bucket}"
+    let reader = if info.chunks == 0 { idle_ordered(s.js, stream, options) } else { s.js.ordered(stream, options)? }
+    Download { js: s.js, info, reader: move reader, hash: std.crypto.Sha256.new(), chunks: 0, size: 0 }
+}
+
+/// The object being read; for a link, the one it leads to.
+pub fn Download.info(d: Download) -> ObjectInfo { d.info.clone() }
+
+/// The next piece, or `.None` at the end. Fails if the data turns out to be damaged, so don't rely
+/// on it before the end.
+pub fn Download.read(mut d: Download) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if d.chunks == d.info.chunks {
+        let digest = "SHA-256=${std.enc.base64_str(d.hash.finish(), .Url)}"
+        if d.size != d.info.size || (d.info.chunks > 0 && !same_digest(digest, d.info.digest)) { fail .Protocol("object is damaged") }
+        return .None
+    }
+    if d.reader.initial_pending() < d.info.chunks { fail .Protocol("object is incomplete") }
+    let m = d.reader.next_timeout(d.js.timeout)?
+    d.hash.update(m.payload)
+    d.chunks += 1
+    d.size += m.payload.len()
+    .Some(m.payload.clone())
+}
+
+/// Some clients leave out the padding.
+priv fn same_digest(a: str, b: str) -> bool { a.replace("=", "") == b.replace("=", "") }
+
+/// Stops reading.
+pub fn Download.stop(move d: Download) {
+    let Download { reader, .. } = move d
+    reader.stop()
+}
+
+/// Reads a whole object, following links.
+pub fn ObjectStore.get(s: ObjectStore, name: str) -> Vec<u8> needs { std.sys.Clock } fails { Error } {
+    let d = s.open(name)?
+    let out: Vec<u8> = []
+    let outcome: Result<(), Error> = try { while d.read()? is .Some(part) { out.append_move(move part) } }
+    d.stop()
+    outcome?
+    out
+}
+
+/// Writes an object to a file, without reading all of it into memory. If this fails, the file may
+/// be incomplete.
+pub fn ObjectStore.get_file(s: ObjectStore, name: str, path: str) needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let d = s.open(name)?
+    let fault = copy_out(mut d, path)
+    d.stop()
+    match fault {
+        .None => {}
+        .Some(.Store(err)) => fail err.clone(),
+        .Some(.File(err)) => fail err.clone(),
+    }
+}
+
+priv fn copy_out(mut d: Download, path: str) -> Option<CopyFault> needs { std.sys.Clock, std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { err => return .Some(.File(err)) }
+    let fault: Option<CopyFault> = .None
+    while fault is .None {
+        match (try d.read()) {
+            .Ok(.Some(part)) => if (try std.sys.Fs.write_all(fd, part)) is .Err(err) { fault = .Some(.File(err.clone())) },
+            .Ok(.None) => break,
+            .Err(err) => fault = .Some(.Store(err.clone())),
+        }
+    }
+    if (try std.sys.Fs.close(move fd)) is .Err(err) && fault is .None { fault = .Some(.File(err.clone())) }
+    fault
+}
+
+// Watching
+
+@derive(Show)
+pub enum ObjectUpdate {
+    /// An object was stored, changed or deleted.
+    Changed(ObjectInfo),
+    /// Everything that was there when watching began has been read.
+    CaughtUp,
+}
+
+/// Follows the changes in a bucket. Finish with [[ObjectWatcher.stop]].
+pub struct ObjectWatcher {
+    priv reader: Ordered,
+    priv ignore_deletes: bool,
+    priv start: Start,
+}
+
+@derive(Copy)
+pub struct ObjectWatchOptions {
+    /// Begin with the next change instead of the objects that exist.
+    pub updates_only: bool = false,
+    pub ignore_deletes: bool = false,
+}
+
+/// Follows the objects of a bucket.
+pub fn ObjectStore.watch(s: ObjectStore, options: ObjectWatchOptions = ObjectWatchOptions {}) -> ObjectWatcher from { s } fails { Error } {
+    let deliver: DeliverPolicy = if options.updates_only { .New } else { .LastPerSubject }
+    let reader = s.js.ordered("OBJ_${s.bucket}", OrderedOptions { filter_subjects: ["$$O.${s.bucket}.M.>"], deliver })?
+    let start: Start = if options.updates_only {
+        .Done
+    } else if reader.initial_pending() == 0 {
+        .Announce
+    } else {
+        .Reading
+    }
+    ObjectWatcher { reader: move reader, ignore_deletes: options.ignore_deletes, start }
+}
+
+/// Stops watching.
+pub fn ObjectWatcher.stop(move w: ObjectWatcher) {
+    let ObjectWatcher { reader, .. } = move w
+    reader.stop()
+}
+
+/// Waits for the next change.
+pub fn ObjectWatcher.next(mut w: ObjectWatcher) -> ObjectUpdate needs { std.sys.Clock } fails { Error } { object_until(mut w, std.u64.MAX)? }
+
+/// Like [[ObjectWatcher.next]], but fails with `Timeout` if nothing happens in time.
+pub fn ObjectWatcher.next_timeout(mut w: ObjectWatcher, timeout: std.time.Duration) -> ObjectUpdate needs { std.sys.Clock } fails { Error } {
+    object_until(mut w, deadline_after(timeout))?
+}
+
+priv fn object_until(mut w: ObjectWatcher, deadline: u64) -> ObjectUpdate needs { std.sys.Clock } fails { Error } {
+    loop {
+        if w.start == .Announce {
+            w.start = .Done
+            return .CaughtUp
+        }
+        let m = ordered_until(mut w.reader, deadline)?
+        let at = m.info()?
+        if w.start == .Reading && at.pending == 0 { w.start = .Announce }
+        let info = read_object(m.payload, at.time)?
+        if !(w.ignore_deletes && info.deleted) { return .Changed(info) }
+    }
+}
+
+/// Describes all objects, with `deleted` also the deleted ones.
+pub fn ObjectStore.list(s: ObjectStore, deleted: bool = false) -> Vec<ObjectInfo> needs { std.sys.Clock } fails { Error } {
+    let w = s.watch(ObjectWatchOptions { ignore_deletes: !deleted })?
+    let out: Vec<ObjectInfo> = []
+    let outcome: Result<(), Error> = try {
+        while w.next_timeout(s.js.timeout)? is .Changed(info) { out.push(info) }
+    }
+    w.stop()
+    outcome?
+    out
+}

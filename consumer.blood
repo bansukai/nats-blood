@@ -321,9 +321,10 @@ priv fn save_consumer(js: JetStream, stream: str, config: ConsumerConfig, action
     let named = config.clone()
     if named.name.len() == 0 {
         if named.durable { fail .Invalid("a durable consumer needs a name") }
-        named.name = js.conn.new_inbox().replace("_INBOX.", "").replace(".", "_")
+        named.name = unique_name(js)
     }
     check_consumer(stream, named.name)?
+    for filter in named.filter_subjects { check_subject(filter, true)? }
     // The server checks permissions against the filter when it is in the subject.
     let filter: str = if named.filter_subjects.len() == 1 { ".${named.filter_subjects[0]}" } else { "" }
     let o = json_out()

@@ -1,7 +1,8 @@
 # NATS client for Blood
 
 A [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue groups, headers,
-request/reply and JetStream, over one connection that any number of tasks can share. Tested with Blood 0.0.25
+request/reply, JetStream, key-value and object stores, over one connection that any number of tasks
+can share. Tested with Blood 0.0.25
 and NATS server 2.11 and 2.15. [ROADMAP.md](ROADMAP.md) lists what is still missing compared with the
 Go client.
 
@@ -106,6 +107,28 @@ priv fn orders(conn: nats.Conn) needs { std.sys.Clock } fails { nats.Error } {
 - **Unacknowledged messages come back** after `ConsumerConfig.ack_wait`, so handling one twice must be
   harmless.
 
+## Key-value and object stores
+
+```rust
+let js = conn.jetstream()
+let kv = js.create_key_value(nats.KeyValueConfig { bucket: "settings", history: 5 })?
+let revision = kv.put("color", "blue")?
+let _ = kv.update("color", "red", revision)?     // fails if somebody else changed it
+if kv.get("color")? is .Some(entry) { ... }      // .None if there is no such key
+
+let files = js.create_object_store(nats.ObjectStoreConfig { bucket: "files" })?
+let _ = files.put_file("report", "report.pdf")?
+let data = files.get("report")?
+```
+
+- **Key-value:** also `create`, `delete`, `purge`, `keys`, `history` and `watch`, which first
+  delivers what is there, then `Update.CaughtUp`, then every change.
+- **Objects** can have any size. `start_put` and `open` handle them piece by piece, and reading
+  checks the data against its hash. There are links, descriptions, `list`, `watch` and `seal`.
+- **Lifetimes of single keys** need `limit_marker_ttl` on the bucket, and can't be shorter than it.
+
+Both use the same format as other NATS clients.
+
 ## Develop
 
 ```sh
@@ -123,8 +146,8 @@ nats reply svc.echo pong
 blood run examples.integration.main -- nats://127.0.0.1:4222
 ```
 
-With `-js` after `nats:2.15`, the server also suits `examples.jetstream.main` and
-`examples.jetstream_reconnect.main`, which reads and writes while you restart the server.
+With `-js` after `nats:2.15`, the server also suits `examples.jetstream.main`,
+`examples.stores.main` and `examples.jetstream_reconnect.main`, which reads and writes while you restart the server.
 
 It also takes `--ca FILE`, `--creds FILE`, `--nkey FILE` and `--tls-first`.
 

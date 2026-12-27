@@ -1,0 +1,51 @@
+/// Names, settings and JSON of key-value and object stores, without a server.
+namespace nats
+
+test "keys and buckets are checked" {
+    for bad in ["", ".a", "a.", "a..b", "a b", "a*", "é"] { assert (try check_key(bad, false)) is .Err(.Invalid(_)) }
+    check_key("a/b_c=1-2.d", false)?
+    check_key("a.*.>", true)?
+    assert (try check_key("a.b*", true)) is .Err(_)
+    assert (try check_bucket("a.b")) is .Err(_)
+    check_bucket("a-B_1")?
+}
+
+test "a bucket is a stream with the settings other clients expect" {
+    let s = kv_stream(KeyValueConfig { bucket: "b", ttl: std.time.seconds(30), sources: [StreamSource { name: "x" }] })?
+    assert s.name == "KV_b" && s.subjects == ["$$KV.b.>"] && s.max_msgs_per_subject == 1
+    assert s.discard == .New && s.deny_delete && s.allow_rollup && s.allow_direct && s.duplicate_window == std.time.seconds(30)
+    assert s.sources[0].name == "KV_x" && s.sources[0].transforms[0].source == "$$KV.x.>" && s.sources[0].transforms[0].destination == "$$KV.b.>"
+    let m = kv_stream(KeyValueConfig { bucket: "b", mirror: .Some(StreamSource { name: "x" }) })?
+    assert m.subjects.len() == 0 && m.mirror_direct && m.mirror is .Some(from) && from.name == "KV_x"
+    assert (try kv_stream(KeyValueConfig { bucket: "b", history: 65 })) is .Err(.Invalid(_))
+}
+
+test "deletions are recognised" {
+    assert read_op([]) == .Put
+    assert read_op([Header { name: "KV-Operation", value: "DEL" }]) == .Delete
+    assert read_op([Header { name: "KV-Operation", value: "PURGE" }]) == .Purge
+    assert read_op([Header { name: "Nats-Marker-Reason", value: "MaxAge" }]) == .Purge
+    assert read_op([Header { name: "Nats-Marker-Reason", value: "Remove" }]) == .Delete
+}
+
+test "object descriptions survive JSON" {
+    let info = ObjectInfo {
+        meta: ObjectMeta { name: "a \"b\"", headers: [Header { name: "X", value: "1" }, Header { name: "X", value: "2" }], chunk_size: 10 },
+        bucket: "b",
+        id: "id",
+        size: 25,
+        chunks: 3,
+        modified: NO_TIME,
+        digest: "SHA-256=x",
+        deleted: false,
+        link: .None,
+    }
+    let text = object_json(info)
+    assert text.contains("\"headers\":{\"X\":[\"1\",\"2\"]}") && text.contains("\"max_chunk_size\":10")
+    let back = read_object(text, NO_TIME)?
+    assert object_json(back) == text && back.meta.headers == info.meta.headers
+    back.link = .Some(ObjectLink { bucket: "o", name: "n" })
+    assert read_object(object_json(back), NO_TIME)?.link == back.link
+}
+
+test "object names are encoded in subjects" { assert meta_subject("b", "a?>") == "$$O.b.M.YT8-" }

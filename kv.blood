@@ -1,0 +1,453 @@
+/// Key-value stores: buckets of keys whose changes can be followed, kept in streams.
+namespace nats
+
+/// Settings of a bucket.
+pub struct KeyValueConfig {
+    pub bucket: str,
+    pub description: str = "",
+    /// Values to keep per key, up to 64.
+    pub history: u64 = 1,
+    /// Forget keys this long after their last change; zero keeps them.
+    pub ttl: std.time.Duration = std.time.seconds(0),
+    /// Limits; -1 for none.
+    pub max_value_size: i64 = -1,
+    pub max_bytes: i64 = -1,
+    pub storage: Storage = .File,
+    pub replicas: u64 = 1,
+    pub compression: Compression = .None,
+    pub placement: Option<Placement> = .None,
+    pub republish: Option<Republish> = .None,
+    /// Another bucket to copy; this one is then read-only here, and writes go to the other.
+    pub mirror: Option<StreamSource> = .None,
+    /// Other buckets whose keys to copy into this one.
+    pub sources: Vec<StreamSource> = [],
+    /// Allow lifetimes for single keys, and tell watchers when a key expires. How long to keep that
+    /// notice; zero to do neither. Needs NATS 2.11 or newer.
+    pub limit_marker_ttl: std.time.Duration = std.time.seconds(0),
+    pub metadata: Map<str, str> = Map.new(),
+}
+
+/// An open bucket. Tasks can share it.
+pub struct KeyValue {
+    priv js: view JetStream,
+    priv bucket: str,
+    priv stream: str,
+    /// Subject before the key, for stored messages and for writing.
+    priv prefix: str,
+    priv write_prefix: str,
+    priv direct: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyOp {
+    Put,
+    Delete,
+    /// Deleted together with its history, or expired.
+    Purge,
+}
+
+/// One revision of a key.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str,
+    pub value: Vec<u8>,
+    /// Goes up with every change in the bucket.
+    pub revision: u64,
+    pub created: std.time.Timestamp,
+    pub op: KeyOp,
+}
+
+/// The value as text.
+pub fn Entry.text(e: Entry) -> str fails { std.Malformed } { std.bytes.to_str(e.value)? }
+
+priv fn check_bucket(name: str) fails { Error } {
+    if name.len() == 0 { fail .Invalid("bucket name is empty") }
+    for b in std.bytes.of_str(name) {
+        if !(is_letter_or_digit(b) || b == '_' || b == '-') { fail .Invalid("bucket name may only have letters, digits, _ and -") }
+    }
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+priv fn check_key(key: str, wildcards: bool) fails { Error } {
+    if key.len() == 0 { fail .Invalid("key is empty") }
+    if key.starts_with(".") || key.ends_with(".") || key.contains("..") { fail .Invalid("key has an empty part") }
+    for b in std.bytes.of_str(key) {
+        let plain = is_letter_or_digit(b) || b == '-' || b == '/' || b == '_' || b == '=' || b == '.'
+        if !plain && !(wildcards && (b == '*' || b == '>')) { fail .Invalid("key may only have letters, digits and - / _ = .") }
+    }
+    for part in key.split(".") {
+        if part.len() > 1 && (part.contains("*") || part.contains(">")) { fail .Invalid("wildcards must stand alone between dots") }
+    }
+    if wildcards { check_subject(key, true)? }
+}
+
+// Buckets
+
+priv fn bucket_source(s: StreamSource, bucket: str, transform: bool) -> StreamSource {
+    let out = s.clone()
+    if out.transforms.len() > 0 { return out }
+    let name: str = if s.name.starts_with("KV_") { s.name[3..].clone() } else { s.name.clone() }
+    out.name = "KV_$name"
+    if transform && (s.api_prefix.len() == 0 || name != bucket) {
+        out.transforms = [SubjectTransform { source: "$$KV.$name.>", destination: "$$KV.$bucket.>" }]
+    }
+    out
+}
+
+priv fn kv_stream(c: KeyValueConfig) -> StreamConfig fails { Error } {
+    check_bucket(c.bucket)?
+    if c.history == 0 || c.history > 64 { fail .Invalid("history must be from 1 to 64") }
+    let two_minutes = std.time.seconds(120)
+    let s = StreamConfig {
+        name: "KV_${c.bucket}",
+        description: c.description.clone(),
+        max_msgs_per_subject: c.history.to_i64(),
+        max_bytes: c.max_bytes,
+        max_age: c.ttl,
+        max_msg_size: c.max_value_size,
+        storage: c.storage,
+        replicas: c.replicas,
+        compression: c.compression,
+        placement: c.placement.clone(),
+        republish: c.republish.clone(),
+        discard: .New,
+        duplicate_window: if c.ttl.ns > 0 && c.ttl.ns < two_minutes.ns { c.ttl } else { two_minutes },
+        allow_rollup: true,
+        deny_delete: true,
+        allow_direct: true,
+        allow_msg_ttl: c.limit_marker_ttl.ns > 0,
+        delete_marker_ttl: c.limit_marker_ttl,
+        metadata: c.metadata.clone(),
+    }
+    if c.mirror is .Some(m) {
+        s.mirror = .Some(bucket_source(m, c.bucket, false))
+        s.mirror_direct = true
+    } else {
+        s.subjects = ["$$KV.${c.bucket}.>"]
+        s.sources = [bucket_source(x, c.bucket, true) for x in c.sources]
+    }
+    s
+}
+
+priv fn open_bucket(js: JetStream, info: StreamInfo) -> KeyValue from { js } {
+    let c = info.config
+    let bucket = c.name[3..].clone()
+    let prefix = "$$KV.$bucket."
+    // Behind another domain or account, writes have to go through its prefix too.
+    let write_prefix: str = if js.prefix == "$$JS.API" { prefix.clone() } else { "${js.prefix}.$prefix" }
+    if c.mirror is .Some(m) && m.name.starts_with("KV_") {
+        // Copied messages keep the subject they had in the original bucket.
+        prefix = "$$KV.${m.name[3..]}."
+        write_prefix = if m.api_prefix.len() > 0 {
+            "${m.api_prefix}.$prefix"
+        } else if js.prefix == "$$JS.API" {
+            prefix.clone()
+        } else {
+            "${js.prefix}.$prefix"
+        }
+    }
+    KeyValue { js, bucket, stream: c.name.clone(), prefix, write_prefix, direct: c.allow_direct }
+}
+
+priv fn check_marker(asked: std.time.Duration, info: StreamInfo) fails { Error } {
+    if asked.ns > 0 && info.config.delete_marker_ttl.ns == 0 { fail .Unsupported("limit_marker_ttl needs NATS 2.11 or newer") }
+}
+
+/// Creates a bucket. Succeeds if it already exists with the same settings.
+pub fn JetStream.create_key_value(js: JetStream, config: KeyValueConfig) -> KeyValue from { js } fails { Error } {
+    let info = js.create_stream(kv_stream(config)?)?
+    check_marker(config.limit_marker_ttl, info)?
+    open_bucket(js, info)
+}
+
+pub fn JetStream.update_key_value(js: JetStream, config: KeyValueConfig) -> KeyValue from { js } fails { Error } {
+    let info = js.update_stream(kv_stream(config)?)?
+    check_marker(config.limit_marker_ttl, info)?
+    open_bucket(js, info)
+}
+
+pub fn JetStream.create_or_update_key_value(js: JetStream, config: KeyValueConfig) -> KeyValue from { js } fails { Error } {
+    let info = js.create_or_update_stream(kv_stream(config)?)?
+    check_marker(config.limit_marker_ttl, info)?
+    open_bucket(js, info)
+}
+
+/// Opens an existing bucket.
+pub fn JetStream.key_value(js: JetStream, bucket: str) -> KeyValue from { js } fails { Error } {
+    check_bucket(bucket)?
+    let info = js.stream_info("KV_$bucket")?
+    open_bucket(js, info)
+}
+
+/// Deletes a bucket with everything in it.
+pub fn JetStream.delete_key_value(js: JetStream, bucket: str) fails { Error } {
+    check_bucket(bucket)?
+    js.delete_stream("KV_$bucket")?
+}
+
+pub fn JetStream.key_value_names(js: JetStream) -> Vec<str> fails { Error } {
+    [name[3..].clone() for name in js.stream_names("$$KV.*.>")? if name.starts_with("KV_")]
+}
+
+pub struct KeyValueStatus {
+    pub bucket: str,
+    /// Stored revisions of all keys, deletions included.
+    pub values: u64,
+    pub bytes: u64,
+    pub history: u64,
+    pub ttl: std.time.Duration,
+    pub limit_marker_ttl: std.time.Duration,
+    /// Everything about the stream behind the bucket.
+    pub stream: StreamInfo,
+}
+
+priv fn kv_status(move info: StreamInfo) -> KeyValueStatus {
+    KeyValueStatus {
+        bucket: info.config.name[3..].clone(),
+        values: info.state.msgs,
+        bytes: info.state.bytes,
+        history: std.num.max<i64>(info.config.max_msgs_per_subject, 0).to_u64(),
+        ttl: info.config.max_age,
+        limit_marker_ttl: info.config.delete_marker_ttl,
+        stream: move info,
+    }
+}
+
+pub fn JetStream.key_values(js: JetStream) -> Vec<KeyValueStatus> fails { Error } {
+    [kv_status(info.clone()) for info in js.streams("$$KV.*.>")? if info.config.name.starts_with("KV_")]
+}
+
+pub fn KeyValue.status(kv: KeyValue) -> KeyValueStatus fails { Error } { kv_status(kv.js.stream_info(kv.stream)?) }
+
+pub fn KeyValue.bucket(kv: KeyValue) -> str { kv.bucket.clone() }
+
+// Reading and writing
+
+/// What a stored message did to its key. Servers write some of these themselves.
+priv fn read_op(headers: Vec<Header>) -> KeyOp {
+    if find_header(headers, "KV-Operation") is .Some(op) {
+        return match op {
+            "DEL" => .Delete,
+            "PURGE" => .Purge,
+            _ => .Put,
+        }
+    }
+    match find_header(headers, "Nats-Marker-Reason") ?? "" {
+        "MaxAge" | "Purge" => .Purge,
+        "Remove" => .Delete,
+        _ => .Put,
+    }
+}
+
+/// The message behind a key, even if it says the key is deleted.
+priv fn get_entry(kv: KeyValue, key: str, pick: Pick) -> Option<Entry> fails { Error } {
+    match move (try kv.js.get_msg(kv.stream, pick, kv.direct)) {
+        .Ok(m) => {
+            if m.subject != "${kv.prefix}$key" { return .None }
+            .Some(Entry { key: key.clone(), value: m.payload.clone(), revision: m.seq, created: m.time, op: read_op(m.headers) })
+        }
+        .Err(err) => {
+            if err is .Api { err_code: 10037, .. } { return .None }
+            fail err
+        }
+    }
+}
+
+priv fn only_put(entry: Option<Entry>) -> Option<Entry> {
+    if entry is .Some(e) && e.op == .Put { entry.clone() } else { .None }
+}
+
+/// The newest value of a key, or `.None` if there is none.
+pub fn KeyValue.get(kv: KeyValue, key: str) -> Option<Entry> fails { Error } {
+    check_key(key, false)?
+    only_put(get_entry(kv, key, .LastOf("${kv.prefix}$key"))?)
+}
+
+/// The value a key had at a revision, or `.None` if that is not stored any more.
+pub fn KeyValue.get_revision(kv: KeyValue, key: str, revision: u64) -> Option<Entry> fails { Error } {
+    check_key(key, false)?
+    only_put(get_entry(kv, key, .Seq(revision))?)
+}
+
+/// Sets a key and returns the new revision.
+pub fn KeyValue.put(kv: KeyValue, key: str, value: [u8]) -> u64 needs { std.sys.Clock } fails { Error } { kv_store(kv, key, value, StoreOptions {})? }
+
+priv fn kv_store(kv: KeyValue, key: str, value: [u8], options: StoreOptions) -> u64 needs { std.sys.Clock } fails { Error } {
+    check_key(key, false)?
+    kv.js.publish("${kv.write_prefix}$key", value, options)?.seq
+}
+
+/// Sets a key only if it has no value yet. If it has one, this fails with an error for which
+/// [[Error.is_wrong_sequence]] is true. With `ttl`, the key expires after that time, which needs
+/// `KeyValueConfig.limit_marker_ttl` and can't be shorter than that.
+pub fn KeyValue.create(kv: KeyValue, key: str, value: [u8], ttl: Option<std.time.Duration> = .None) -> u64 needs { std.sys.Clock } fails { Error } {
+    match move (try kv_store(kv, key, value, StoreOptions { expected_last_subject_seq: .Some(0), ttl })) {
+        .Ok(revision) => revision,
+        .Err(err) => {
+            if !err.is_wrong_sequence() { fail err }
+            // A deleted key has a last message as well.
+            let last = get_entry(kv, key, .LastOf("${kv.prefix}$key"))?
+            if last is .Some(e) && e.op != .Put {
+                return kv_store(kv, key, value, StoreOptions { expected_last_subject_seq: .Some(e.revision), ttl })?
+            }
+            fail err
+        }
+    }
+}
+
+/// Sets a key only if `revision` is still its newest one. Otherwise this fails with an error for
+/// which [[Error.is_wrong_sequence]] is true.
+pub fn KeyValue.update(kv: KeyValue, key: str, value: [u8], revision: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    kv_store(kv, key, value, StoreOptions { expected_last_subject_seq: .Some(revision) })?
+}
+
+@derive(Copy)
+pub struct DeleteOptions {
+    /// Only if this is still the newest revision.
+    pub revision: Option<u64> = .None,
+    /// Only for `purge`: forget after this long that there was a key.
+    pub ttl: Option<std.time.Duration> = .None,
+}
+
+/// Deletes a key but keeps its history.
+pub fn KeyValue.delete(kv: KeyValue, key: str, options: DeleteOptions = DeleteOptions {}) needs { std.sys.Clock } fails { Error } {
+    if options.ttl is .Some(_) { fail .Invalid("only purge takes a ttl") }
+    let headers: Vec<Header> = [Header { name: "KV-Operation", value: "DEL" }]
+    let _ = kv_store(kv, key, "", StoreOptions { headers, expected_last_subject_seq: options.revision })?
+}
+
+/// Deletes a key and its history.
+pub fn KeyValue.purge(kv: KeyValue, key: str, options: DeleteOptions = DeleteOptions {}) needs { std.sys.Clock } fails { Error } {
+    let headers: Vec<Header> = [Header { name: "KV-Operation", value: "PURGE" }, Header { name: "Nats-Rollup", value: "sub" }]
+    let _ = kv_store(kv, key, "", StoreOptions { headers, expected_last_subject_seq: options.revision, ttl: options.ttl })?
+}
+
+/// Cleans up what deleted keys left behind. Notices younger than `keep` stay, so that watchers that
+/// were away still learn about them.
+pub fn KeyValue.purge_deletes(kv: KeyValue, keep: std.time.Duration = std.time.seconds(1800)) needs { std.sys.Clock } fails { Error } {
+    let limit = std.sys.Clock.wall().ns - keep.ns
+    for e in snapshot(kv, [], WatchOptions {})? {
+        if e.op == .Put { continue }
+        // Purging stops before a position, so anything written since is safe.
+        let before = if e.created.ns <= limit { e.revision + 1 } else { e.revision }
+        // Position 1 has nothing before it, and to older servers it means no limit.
+        if before > 1 { let _ = kv.js.purge_stream(kv.stream, PurgeOptions { subject: "${kv.prefix}${e.key}", before_seq: before })? }
+    }
+}
+
+// Watching
+
+@derive(Copy)
+pub struct WatchOptions {
+    /// Begin with all stored revisions, not just the newest of each key.
+    pub history: bool = false,
+    /// Begin with the next change.
+    pub updates_only: bool = false,
+    pub ignore_deletes: bool = false,
+    /// Leave out the values.
+    pub keys_only: bool = false,
+    /// Continue from this revision; zero to not.
+    pub from_revision: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub enum Update {
+    /// A key was set or deleted.
+    Changed(Entry),
+    /// Everything that was there when watching began has been read; from here on it is news.
+    CaughtUp,
+}
+
+/// Follows the changes in a bucket. Finish with [[Watcher.stop]].
+pub struct Watcher {
+    priv reader: Ordered,
+    priv prefix: str,
+    priv ignore_deletes: bool,
+    priv start: Start,
+    priv received: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Start { Reading, Announce, Done }
+
+/// Follows the keys that match one of `keys`, which may have wildcards; empty for all.
+pub fn KeyValue.watch(kv: KeyValue, keys: Vec<str> = [], options: WatchOptions = WatchOptions {}) -> Watcher from { kv } fails { Error } {
+    for key in keys { check_key(key, true)? }
+    let filter_subjects = ["${kv.prefix}$key" for key in keys]
+    if keys.len() == 0 { filter_subjects.push("${kv.prefix}>") }
+    let deliver: DeliverPolicy = if options.from_revision > 0 {
+        .ByStartSequence
+    } else if options.updates_only {
+        .New
+    } else if options.history {
+        .All
+    } else {
+        .LastPerSubject
+    }
+    let reader = kv.js.ordered(kv.stream, OrderedOptions { filter_subjects, deliver, start_seq: options.from_revision, headers_only: options.keys_only })?
+    let start: Start = if options.updates_only {
+        .Done
+    } else if reader.initial_pending() == 0 {
+        .Announce
+    } else {
+        .Reading
+    }
+    Watcher { reader: move reader, prefix: kv.prefix.clone(), ignore_deletes: options.ignore_deletes, start, received: 0 }
+}
+
+/// Stops watching.
+pub fn Watcher.stop(move w: Watcher) {
+    let Watcher { reader, .. } = move w
+    reader.stop()
+}
+
+/// Waits for the next change.
+pub fn Watcher.next(mut w: Watcher) -> Update needs { std.sys.Clock } fails { Error } { watch_until(mut w, std.u64.MAX)? }
+
+/// Like [[Watcher.next]], but fails with `Timeout` if nothing happens in time.
+pub fn Watcher.next_timeout(mut w: Watcher, timeout: std.time.Duration) -> Update needs { std.sys.Clock } fails { Error } {
+    watch_until(mut w, deadline_after(timeout))?
+}
+
+priv fn watch_until(mut w: Watcher, deadline: u64) -> Update needs { std.sys.Clock } fails { Error } {
+    loop {
+        if w.start == .Announce {
+            w.start = .Done
+            return .CaughtUp
+        }
+        let m = ordered_until(mut w.reader, deadline)?
+        let info = m.info()?
+        w.received += 1
+        if w.start == .Reading && (info.pending == 0 || w.received >= w.reader.initial_pending()) { w.start = .Announce }
+        let op = read_op(m.headers)
+        if (w.ignore_deletes && op != .Put) || !m.subject.starts_with(w.prefix) { continue }
+        return .Changed(Entry { key: m.subject[w.prefix.len()..].clone(), value: m.payload.clone(), revision: info.stream_seq, created: info.time, op })
+    }
+}
+
+/// Everything a watcher finds until it has caught up.
+priv fn snapshot(kv: KeyValue, keys: Vec<str>, options: WatchOptions) -> Vec<Entry> needs { std.sys.Clock } fails { Error } {
+    let w = kv.watch(keys, options)?
+    let out: Vec<Entry> = []
+    let outcome: Result<(), Error> = try {
+        while w.next_timeout(kv.js.timeout)? is .Changed(e) { out.push(e) }
+    }
+    w.stop()
+    outcome?
+    out
+}
+
+/// Names of all keys that have a value and match one of `filters`; empty for all.
+pub fn KeyValue.keys(kv: KeyValue, filters: Vec<str> = []) -> Vec<str> needs { std.sys.Clock } fails { Error } {
+    // A key that changes meanwhile shows up twice.
+    let seen: Set<str> = Set.new()
+    for e in snapshot(kv, filters, WatchOptions { ignore_deletes: true, keys_only: true })? { let _ = seen.insert(e.key.clone()) }
+    [key.clone() for key in seen.items_view()]
+}
+
+/// The stored revisions of a key, oldest first, deletions included.
+pub fn KeyValue.history(kv: KeyValue, key: str) -> Vec<Entry> needs { std.sys.Clock } fails { Error } {
+    check_key(key, false)?
+    snapshot(kv, [key.clone()], WatchOptions { history: true })?
+}

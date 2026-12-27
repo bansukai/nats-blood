@@ -365,6 +365,11 @@ pub struct PendingRequest {
 /// Sends a request without waiting, so that one task can have many under way.
 pub fn Conn.start_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header> = []) -> PendingRequest fails { Error } {
     check_subject(subject, false)?
+    begin_request(c, subject, payload, headers)?
+}
+
+/// [[Conn.start_request]] for a subject that is known to be fine.
+priv fn begin_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header>) -> PendingRequest fails { Error } {
     let answer = std.sync.Channel.new<Msg>(1)
     let added: Result<std.SlotMap.Key<std.sync.Sink<Msg>>, Error> = c.state.with { mut st => {
         if st.ended is .Some(err) { return .Err(err.clone()) }

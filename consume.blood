@@ -386,16 +386,7 @@ pub struct Ordered {
 /// Reads a stream in order, for one reader. If anything is lost on the way it continues from the
 /// last message with a new consumer.
 pub fn JetStream.ordered(js: JetStream, stream: str, options: OrderedOptions = OrderedOptions {}) -> Ordered from { js } fails { Error } {
-    let o = Ordered {
-        js,
-        stream: stream.clone(),
-        options: OrderedOptions { filter_subjects: options.filter_subjects.clone(), ..options },
-        reader: .None,
-        consumer: "",
-        stream_seq: 0,
-        consumer_seq: 0,
-        initial: 0,
-    }
+    let o = idle_ordered(js, stream, options)
     match move (try restart(mut o)) {
         .Ok(pending) => {
             o.initial = pending
@@ -405,6 +396,20 @@ pub fn JetStream.ordered(js: JetStream, stream: str, options: OrderedOptions = O
             o.stop()
             fail err
         }
+    }
+}
+
+/// A reader that has not asked the server for anything.
+priv fn idle_ordered(js: JetStream, stream: str, options: OrderedOptions) -> Ordered from { js } {
+    Ordered {
+        js,
+        stream: stream.clone(),
+        options: OrderedOptions { filter_subjects: options.filter_subjects.clone(), ..options },
+        reader: .None,
+        consumer: "",
+        stream_seq: 0,
+        consumer_seq: 0,
+        initial: 0,
     }
 }
 

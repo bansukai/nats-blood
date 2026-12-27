@@ -1,0 +1,148 @@
+/// Checks key-value and object stores against a real server that runs with `-js`:
+/// `blood run examples.stores.main -- nats://127.0.0.1:4222`.
+/// It creates and deletes buckets whose names start with `blood_`.
+namespace examples.stores
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn wait() -> std.time.Duration { std.time.seconds(5) }
+
+/// Ignores that there was nothing to delete.
+priv fn gone(outcome: Result<(), nats.Error>) fails { nats.Error } {
+    if outcome is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+}
+
+priv fn text(e: Option<nats.Entry>) -> str { if e is .Some(x) { x.text() ?? "(not text)" } else { "(none)" } }
+
+priv fn keys_and_values(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    gone(try js.delete_key_value("blood_kv"))?
+    let kv = js.create_key_value(nats.KeyValueConfig { bucket: "blood_kv", history: 5, limit_marker_ttl: std.time.seconds(1) })?
+    assert kv.get("a")? is .None && kv.keys()?.len() == 0 && kv.history("a")?.len() == 0
+    let one = kv.put("a", "1")?
+    let two = kv.update("a", "2", one)?
+    assert text(kv.get("a")?) == "2" && text(kv.get_revision("a", one)?) == "1"
+    assert kv.get_revision("other", one)? is .None
+    let late = try kv.update("a", "x", one)
+    assert late is .Err(err) && err.is_wrong_sequence()
+    let taken = try kv.create("a", "x")
+    assert taken is .Err(err) && err.is_wrong_sequence()
+    say("ok put, get, update")
+
+    kv.delete("a", nats.DeleteOptions { revision: .Some(two) })?
+    assert kv.get("a")? is .None
+    let three = kv.create("a", "3")?
+    let ops = [e.op for e in kv.history("a")?]
+    assert ops == [nats.KeyOp.Put, nats.KeyOp.Put, nats.KeyOp.Delete, nats.KeyOp.Put]
+    let _ = kv.put("b.c", "4")?
+    assert kv.keys()? == ["a", "b.c"] && kv.keys(["b.*"])? == ["b.c"]
+    kv.purge("a")?
+    assert kv.history("a")?.len() == 1 && kv.keys()? == ["b.c"]
+    kv.purge_deletes()?
+    assert kv.history("a")?.len() == 1
+    kv.purge_deletes(std.time.seconds(0))?
+    assert kv.history("a")?.len() == 0 && kv.get("b.c")? is .Some(_)
+    assert three > two
+    say("ok delete, purge, history, keys")
+
+    let w = kv.watch()?
+    let sent = try kv.put("d", "5")
+    let short = try kv.create("short", "6", .Some(std.time.seconds(1)))
+    let first = try w.next_timeout(wait())
+    let second = try w.next_timeout(wait())
+    let third = try w.next_timeout(wait())
+    let fourth = try w.next_timeout(wait())
+    let expiry = try w.next_timeout(wait())
+    w.stop()
+    let _ = sent?
+    let _ = short?
+    assert first? is .Changed(e) && e.key == "b.c"
+    assert second? is .CaughtUp
+    assert third? is .Changed(e) && e.key == "d" && e.op == .Put
+    assert fourth? is .Changed(e) && e.key == "short"
+    assert expiry? is .Changed(e) && e.key == "short" && e.op == .Purge
+    assert kv.get("short")? is .None
+    say("ok watch and expiry")
+
+    // A copy of the bucket: reading there, writing through to the original.
+    gone(try js.delete_key_value("blood_copy"))?
+    let copy = js.create_key_value(nats.KeyValueConfig { bucket: "blood_copy", mirror: .Some(nats.StreamSource { name: "blood_kv" }) })?
+    let _ = copy.put("m", "7")?
+    assert text(kv.get("m")?) == "7"
+    std.sys.Clock.sleep(std.time.millis(500))
+    assert text(copy.get("m")?) == "7" && copy.keys()?.contains("m")
+    gone(try js.delete_key_value("blood_sum"))?
+    let sum = js.create_key_value(nats.KeyValueConfig { bucket: "blood_sum", sources: [nats.StreamSource { name: "blood_kv" }] })?
+    std.sys.Clock.sleep(std.time.millis(500))
+    assert text(sum.get("m")?) == "7"
+    assert js.key_value_names()?.contains("blood_kv") && kv.status()?.history == 5
+    for name in ["blood_sum", "blood_copy", "blood_kv"] { js.delete_key_value(name)? }
+    say("ok mirrors and sources")
+}
+
+priv fn payload(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { out.push((i * 31 % 251).to_u8()) }
+    out
+}
+
+priv fn objects(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { nats.Error, std.sys.IoError } {
+    gone(try js.delete_object_store("blood_obj"))?
+    let store = js.create_object_store(nats.ObjectStoreConfig { bucket: "blood_obj" })?
+    let missing = try store.get("nothing")
+    assert missing is .Err(err) && err.is_not_found()
+    let big = payload(10_000_000)
+    let info = store.put("big file.bin", big)?
+    assert info.size == 10_000_000 && info.chunks == 77
+    assert store.get("big file.bin")? == big
+    let before = store.status()?.stream.state.msgs
+    let _ = store.put("big file.bin", "small")?
+    assert store.status()?.stream.state.msgs < before - 70
+    assert (std.bytes.to_str(store.get("big file.bin")?) ?? "") == "small"
+    let _ = store.put("empty", "")?
+    assert store.get("empty")?.len() == 0
+    say("ok objects of 0, 5 and 10,000,000 bytes")
+
+    let _ = store.add_link("alias", store.info("big file.bin")?)?
+    assert store.get("alias")?.len() == 5
+    let meta = nats.ObjectMeta { name: "renamed", description: "d", headers: [nats.Header { name: "X", value: "1" }, nats.Header { name: "X", value: "2" }] }
+    store.update_meta("big file.bin", meta)?
+    let renamed = store.info("renamed")?
+    assert renamed.meta.description == "d" && renamed.meta.headers.len() == 2
+    assert (try store.info("big file.bin")) is .Err(_)
+    store.delete("renamed")?
+    assert (try store.info("renamed")) is .Err(_) && store.info("renamed", true)?.deleted
+    let names = [i.meta.name.clone() for i in store.list()?]
+    assert names == ["empty", "alias"] && store.list(true)?.len() == 3
+    say("ok links, names, deletion, list")
+
+    let path = "/tmp/blood-nats-object-${std.sys.Clock.now()}"
+    std.sys.Fs.write(path, big)?
+    let _ = store.put_file("file", path)?
+    std.sys.Fs.remove(path)?
+    store.get_file("file", path)?
+    let same = std.sys.Fs.read(path)? == big
+    std.sys.Fs.remove(path)?
+    assert same
+    store.seal()?
+    assert store.status()?.sealed && (try store.put("late", "x")) is .Err(_)
+    assert js.object_store_names()?.contains("blood_obj")
+    js.delete_object_store("blood_obj")?
+    say("ok files and sealing")
+}
+
+priv fn run(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { nats.Error } {
+    let js = c.jetstream()
+    keys_and_values(js)?
+    try { objects(js)? } catch { std.sys.IoError { .. } => fail .Invalid("could not use a temporary file"), _ => ? }
+    say("all good")
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let (config, _) = examples.settings()?
+    let done: Result<(), nats.Error> = provide { std.tasks.PoolTasks } { nats.connect(config) { c => try run(c) }? }
+    if done is .Err(err) {
+        std.sys.Stdio.eprintln("nats: $err")
+        return 1
+    }
+    0
+}
