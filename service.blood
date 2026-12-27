@@ -1,0 +1,423 @@
+/// Services: request handlers that the `nats` tool and other clients can discover and monitor.
+namespace nats
+
+pub struct ServiceConfig {
+    /// Letters, digits, - and _.
+    pub name: str,
+    /// Such as `1.0.0`; see semver.org.
+    pub version: str,
+    pub description: str = "",
+    pub endpoints: Vec<Endpoint> = [],
+    /// Queue group for endpoints that inherit it.
+    pub queue: str = "q",
+    pub metadata: Map<str, str> = Map.new(),
+    /// Requests to keep waiting, for all endpoints together.
+    pub max_pending_msgs: u64 = 65_536,
+    pub max_pending_bytes: u64 = 67_108_864,
+    /// Subject prefix for discovery.
+    pub api_prefix: str = "$$SRV",
+}
+
+/// Who gets a request when a service runs several times.
+@derive(Eq, Show)
+pub enum Sharing {
+    /// One instance, in the service's queue group.
+    Inherit,
+    /// One instance of those with this queue group.
+    Queue(str),
+    /// Every instance.
+    Everyone,
+}
+
+/// A subject that a service answers.
+pub struct Endpoint {
+    pub name: str,
+    /// Empty for the same as the name. Can have wildcards.
+    pub subject: str = "",
+    pub sharing: Sharing = .Inherit,
+    pub metadata: Map<str, str> = Map.new(),
+}
+
+/// Puts endpoints under a common subject prefix. Those that inherit their sharing get `sharing`.
+pub fn endpoint_group(prefix: str, endpoints: Vec<Endpoint>, sharing: Sharing = .Inherit) -> Vec<Endpoint> {
+    [Endpoint {
+        name: e.name.clone(),
+        subject: "$prefix.${if e.subject.len() > 0 { e.subject } else { e.name }}",
+        sharing: if e.sharing == .Inherit { sharing.clone() } else { e.sharing.clone() },
+        metadata: e.metadata.clone(),
+    } for e in endpoints]
+}
+
+/// What an endpoint has done.
+@derive(Eq, Show)
+pub struct EndpointStats {
+    pub name: str,
+    pub subject: str,
+    /// Empty if every instance gets the requests.
+    pub queue: str,
+    pub requests: u64,
+    pub errors: u64,
+    pub last_error: str,
+    pub processing_time: std.time.Duration,
+}
+
+priv struct EndpointState {
+    stats: EndpointStats,
+    metadata: Map<str, str>,
+    key: std.SlotMap.Key<Route>,
+    /// Extra statistics as JSON.
+    data: str,
+}
+
+/// A running service, valid inside the [[Conn.serve]] block. Tasks can share it to handle several
+/// requests at once.
+pub struct Service {
+    priv conn: view Conn,
+    priv config: ServiceConfig,
+    priv id: str,
+    priv requests: std.sync.Channel<Msg>,
+    priv control: std.sync.Channel<Msg>,
+    priv meter: Shared<Meter>,
+    priv started: std.sync.Mutex<std.time.Timestamp>,
+    priv endpoints: std.sync.Mutex<Vec<EndpointState>>,
+}
+
+/// A request to answer: end it with [[Service.respond]], [[Service.refuse]] or [[Service.done]].
+/// The compiler makes sure that none is forgotten.
+pub linear struct Request {
+    pub msg: Msg,
+    /// Name of the endpoint.
+    pub endpoint: str,
+    priv key: std.SlotMap.Key<Route>,
+    priv started: u64,
+}
+
+// Checks
+
+priv fn is_name(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if !(is_letter_or_digit(b) || b == '-' || b == '_') { return false } }
+    text.len() > 0
+}
+
+/// A number without leading zeros.
+priv fn is_plain_number(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
+    text.len() > 0 && (text.len() == 1 || !text.starts_with("0"))
+}
+
+priv fn is_digits(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// The text before and after the first `mark`, if there is one.
+priv fn cut(text: str, mark: str) -> (str, Option<str>) {
+    let at = text.find(mark) ?? text.len()
+    if at == text.len() { return (text.clone(), .None) }
+    (text[0..at].clone(), .Some(text[at + 1..].clone()))
+}
+
+/// Dot-separated labels of letters, digits and dashes.
+priv fn are_labels(text: str, plain_numbers: bool) -> bool {
+    for part in text.split(".") {
+        if !is_name(part) || part.contains("_") { return false }
+        if plain_numbers && is_digits(part) && !is_plain_number(part) { return false }
+    }
+    true
+}
+
+priv fn is_version(text: str) -> bool {
+    let (rest, build) = cut(text, "+")
+    if build is .Some(b) && !are_labels(b, false) { return false }
+    let (core, label) = cut(rest, "-")
+    if label is .Some(l) && !are_labels(l, true) { return false }
+    let numbers = core.split(".")
+    if numbers.len() != 3 { return false }
+    for n in numbers { if !is_plain_number(n) { return false } }
+    true
+}
+
+priv fn check_service(c: ServiceConfig) fails { Error } {
+    if !is_name(c.name) { fail .Invalid("service name may only have letters, digits, - and _") }
+    if !is_version(c.version) { fail .Invalid("service version must look like 1.0.0") }
+    check_queue(c.queue)?
+    check_subject(c.api_prefix, false)?
+}
+
+// Discovery
+
+@derive(Copy, Eq, Show)
+pub enum ServiceVerb { Ping, Info, Stats }
+
+/// Subject to ask services about themselves: all of them, those called `name`, or a single one.
+pub fn service_subject(verb: ServiceVerb, name: str = "", id: str = "", prefix: str = "$$SRV") -> str {
+    let out = "$prefix.${match verb { .Ping => "PING", .Info => "INFO", .Stats => "STATS" }}"
+    if name.len() > 0 { out.push(".$name") }
+    if name.len() > 0 && id.len() > 0 { out.push(".$id") }
+    out
+}
+
+priv fn identity(s: Service, kind: str) -> JsonOut {
+    let o = json_out()
+    put_raw(mut o, "name", quote(s.config.name))
+    put_raw(mut o, "id", quote(s.id))
+    put_raw(mut o, "version", quote(s.config.version))
+    put_raw(mut o, "metadata", std.json.encode(s.config.metadata))
+    put_raw(mut o, "type", quote("io.nats.micro.v1.${kind}_response"))
+    o
+}
+
+priv fn info_json(s: Service) -> str {
+    let o = identity(s, "info")
+    put_raw(mut o, "description", quote(s.config.description))
+    let items = s.endpoints.with { mut list => [endpoint_json(e) for e in list] }
+    put_raw(mut o, "endpoints", "[${std.text.join(items, ",")}]")
+    json_end(o)
+}
+
+priv fn endpoint_json(e: EndpointState) -> str {
+    let o = json_out()
+    put_raw(mut o, "name", quote(e.stats.name))
+    put_raw(mut o, "subject", quote(e.stats.subject))
+    put_raw(mut o, "queue_group", quote(e.stats.queue))
+    put_raw(mut o, "metadata", std.json.encode(e.metadata))
+    json_end(o)
+}
+
+priv fn stats_json(s: Service) -> str {
+    let o = identity(s, "stats")
+    put_time(mut o, "started", .Some(s.started.with { mut t => t }))
+    let items = s.endpoints.with { mut list => [endpoint_stats_json(e) for e in list] }
+    put_raw(mut o, "endpoints", "[${std.text.join(items, ",")}]")
+    json_end(o)
+}
+
+priv fn endpoint_stats_json(e: EndpointState) -> str {
+    let s = e.stats
+    let o = json_out()
+    put_raw(mut o, "name", quote(s.name))
+    put_raw(mut o, "subject", quote(s.subject))
+    put_raw(mut o, "queue_group", quote(s.queue))
+    put_raw(mut o, "num_requests", "${s.requests}")
+    put_raw(mut o, "num_errors", "${s.errors}")
+    put_raw(mut o, "last_error", quote(s.last_error))
+    put_raw(mut o, "processing_time", "${s.processing_time.ns}")
+    let average = if s.requests > 0 { s.processing_time.ns / s.requests.to_i64() } else { 0 }
+    put_raw(mut o, "average_processing_time", "$average")
+    if e.data.len() > 0 { put_raw(mut o, "data", e.data) }
+    json_end(o)
+}
+
+/// Answers discovery until the service stops.
+priv fn answer_discovery(s: Service) {
+    let prefix = "${s.config.api_prefix}."
+    loop {
+        let got: Option<Msg> = try { .Some(s.control.recv()?) } catch { std.sync.ChannelClosed => .None }
+        let .Some(msg) = got else { return }
+        s.meter.with { m => { let _ = m.pending_bytes.fetch_sub(msg.payload.len(), .Relaxed) } }
+        if msg.reply.len() == 0 { continue }
+        let verb = msg.subject.replace(prefix, "")
+        let answer: str = if verb.starts_with("PING") {
+            json_end(identity(s, "ping"))
+        } else if verb.starts_with("INFO") {
+            info_json(s)
+        } else {
+            stats_json(s)
+        }
+        // If the connection is gone, so is whoever asked.
+        if (try s.conn.publish(msg.reply, answer)) is .Err(_) { continue }
+    }
+}
+
+// Running
+
+/// Runs a service for as long as `body` runs. Discovery is answered in the background; `body` has
+/// to handle the requests:
+///
+/// ```blood
+/// let done: Result<(), nats.Error> = conn.serve(config) { service => try work(service) }?
+/// ```
+pub fn Conn.serve<T>(c: Conn, config: ServiceConfig, body: (Service) -> T from { body } fails E) -> T needs { std.tasks.Tasks, std.sys.Clock } fails { Error, E } {
+    check_service(config)?
+    let s = Service {
+        conn: c,
+        config: config.clone(),
+        id: c.new_inbox().replace("_INBOX.", "").replace(".", "_"),
+        requests: std.sync.Channel.new<Msg>(std.num.max<u64>(config.max_pending_msgs, 1)),
+        control: std.sync.Channel.new<Msg>(1024),
+        meter: new_meter(),
+        started: std.sync.Mutex.new(std.sys.Clock.wall()),
+        endpoints: std.sync.Mutex.new([]),
+    }
+    defer release_service(move s)
+    let control: Vec<std.SlotMap.Key<Route>> = []
+    defer remove_routes(c, control)
+    for e in config.endpoints { s.add_endpoint(e)? }
+    for verb in [ServiceVerb.Ping, ServiceVerb.Info, ServiceVerb.Stats] {
+        let p = config.api_prefix
+        for subject in [service_subject(verb, "", "", p), service_subject(verb, config.name, "", p), service_subject(verb, config.name, s.id, p)] {
+            control.push(add_route(c, s.control, s.meter, subject, SubscribeOptions {})?)
+        }
+    }
+    scope {
+        let task = fork { answer_discovery(s) }
+        defer end_discovery(s, move task)
+        body(s)?
+    }
+}
+
+priv fn end_discovery(s: Service, move task: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+    s.control.close()
+    task.join_ok()
+}
+
+priv fn release_service(move s: Service) {
+    let Service { conn, requests, control, meter, started, endpoints, .. } = move s
+    remove_routes(conn, [e.key for e in std.sync.Mutex.into_inner(move endpoints)])
+    let _ = std.sync.Mutex.into_inner(move started)
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move control)
+    meter.release()
+}
+
+/// Adds an endpoint while the service runs.
+pub fn Service.add_endpoint(s: Service, e: Endpoint) fails { Error } {
+    if !is_name(e.name) { fail .Invalid("endpoint name may only have letters, digits, - and _") }
+    let subject: str = if e.subject.len() > 0 { e.subject.clone() } else { e.name.clone() }
+    for prefix in ["$$SRV", s.config.api_prefix.clone()] {
+        if subject == prefix || subject.starts_with("$prefix.") { fail .Invalid("endpoint subject is reserved for discovery") }
+    }
+    let queue: str = match e.sharing {
+        .Inherit => s.config.queue.clone(),
+        .Queue(name) => name.clone(),
+        .Everyone => "",
+    }
+    let key = add_route(s.conn, s.requests, s.meter, subject, SubscribeOptions { queue: queue.clone(), max_pending_bytes: s.config.max_pending_bytes })?
+    let stats = empty_stats(e.name, subject, queue)
+    s.endpoints.with { mut list => list.push(EndpointState { stats, metadata: e.metadata.clone(), key, data: "" }) }
+}
+
+priv fn empty_stats(name: str, subject: str, queue: str) -> EndpointStats {
+    EndpointStats {
+        name: name.clone(),
+        subject: subject.clone(),
+        queue: queue.clone(),
+        requests: 0,
+        errors: 0,
+        last_error: "",
+        processing_time: std.time.seconds(0),
+    }
+}
+
+/// Waits for the next request to any endpoint. `.None` means the service has stopped.
+pub fn Service.next(s: Service) -> Option<Request> needs { std.sys.Clock } {
+    loop {
+        let got: Option<Msg> = try { .Some(s.requests.recv()?) } catch { std.sync.ChannelClosed => .None }
+        let .Some(msg) = got else { return .None }
+        if accept(s, msg) is .Some(req) { return .Some(move req) }
+    }
+}
+
+/// Like [[Service.next]], but fails with `Timeout` if there is no request in time.
+pub fn Service.next_timeout(s: Service, timeout: std.time.Duration) -> Option<Request> needs { std.sys.Clock } fails { Error } {
+    let deadline = deadline_after(timeout)
+    loop {
+        let got = s.requests.recv_timeout(std.u64.saturating_sub(deadline, std.sys.Clock.now()))
+        if got is .Err(.Closed) { return .None }
+        let .Some(msg) = got.ok() else { fail .Timeout("no request in time") }
+        if accept(s, msg) is .Some(req) { return .Some(move req) }
+    }
+}
+
+priv fn accept(s: Service, msg: Msg) -> Option<Request> needs { std.sys.Clock } {
+    s.meter.with { m => { let _ = m.pending_bytes.fetch_sub(msg.payload.len(), .Relaxed) } }
+    let .Some(key) = std.SlotMap.Key.from_raw<Route>(msg.sid - 1) else { return .None }
+    let name: Option<str> = s.endpoints.with { mut list => {
+        for e in list { if e.key == key { return .Some(e.stats.name.clone()) } }
+        .None
+    } }
+    let .Some(endpoint) = name else { return .None }
+    .Some(Request { msg: msg.clone(), endpoint, key, started: std.sys.Clock.now() })
+}
+
+/// Updates the statistics after a request.
+priv fn settle(s: Service, move r: Request, error: str) needs { std.sys.Clock } {
+    let Request { key, started, .. } = move r
+    let took = std.sys.Clock.now() - started
+    s.endpoints.with { mut list => {
+        for i in 0..list.len() {
+            if list[i].key != key { continue }
+            list[i].stats.requests += 1
+            list[i].stats.processing_time.ns += took.to_i64()
+            if error.len() > 0 {
+                list[i].stats.errors += 1
+                list[i].stats.last_error = error.clone()
+            }
+        }
+    } }
+}
+
+/// Answers a request.
+pub fn Service.respond(s: Service, move r: Request, payload: [u8], headers: Vec<Header> = []) needs { std.sys.Clock } fails { Error } {
+    finish_request_with(s, move r, payload, headers, "")?
+}
+
+/// Answers a request with an error. `code` is up to the service, often like an HTTP status.
+pub fn Service.refuse(s: Service, move r: Request, code: str, description: str, payload: [u8] = "", headers: Vec<Header> = []) needs { std.sys.Clock } fails { Error } {
+    let all_headers = [h.clone() for h in headers]
+    all_headers.push(Header { name: "Nats-Service-Error", value: description.clone() })
+    all_headers.push(Header { name: "Nats-Service-Error-Code", value: code.clone() })
+    finish_request_with(s, move r, payload, all_headers, "$code:$description")?
+}
+
+priv fn finish_request_with(s: Service, move r: Request, payload: [u8], headers: Vec<Header>, error: str) needs { std.sys.Clock } fails { Error } {
+    let sent = try s.send(r, payload, headers)
+    settle(s, move r, if sent is .Err(err) { "$err" } else { error.clone() })
+    sent?
+}
+
+/// Sends one of several answers; the request stays open.
+pub fn Service.send(s: Service, r: Request, payload: [u8], headers: Vec<Header> = []) fails { Error } {
+    if r.msg.reply.len() == 0 { fail .Invalid("request has no reply subject") }
+    s.conn.publish(r.msg.reply, payload, PublishOptions { headers: headers.clone() })?
+}
+
+/// Ends a request without a further answer.
+pub fn Service.done(s: Service, move r: Request) needs { std.sys.Clock } { settle(s, move r, "") }
+
+/// Takes no more requests. Those that already arrived can still be read with [[Service.next]],
+/// which then returns `.None`.
+pub fn Service.stop(s: Service, timeout: std.time.Duration = std.time.seconds(5)) fails { Error } {
+    let keys = s.endpoints.with { mut list => [e.key for e in list] }
+    drain_routes(s.conn, keys, timeout)?
+    s.requests.close()
+}
+
+/// Tells this instance from others of the same service.
+pub fn Service.id(s: Service) -> str { s.id.clone() }
+
+pub fn Service.stats(s: Service) -> Vec<EndpointStats> { s.endpoints.with { mut list => [e.stats.clone() for e in list] } }
+
+/// Adds something of your own, written as JSON, to the statistics of an endpoint.
+pub fn Service.set_data(s: Service, endpoint: str, json: str) fails { Error } {
+    if (try std.json.Doc.parse(json)) is .Err(_) { fail .Invalid("data is not valid JSON") }
+    s.endpoints.with { mut list => {
+        for i in 0..list.len() { if list[i].stats.name == endpoint { list[i].data = json.clone() } }
+    } }
+}
+
+/// Starts all statistics from zero.
+pub fn Service.reset_stats(s: Service) {
+    s.endpoints.with { mut list => {
+        for i in 0..list.len() {
+            let old = list[i].stats.clone()
+            list[i].stats = empty_stats(old.name, old.subject, old.queue)
+        }
+    } }
+}
+
+/// The code and description if a service answered a request with an error.
+pub fn Msg.service_error(m: Msg) -> Option<(str, str)> {
+    let .Some(description) = m.header("Nats-Service-Error") else { return .None }
+    .Some((m.header("Nats-Service-Error-Code") ?? "", description))
+}

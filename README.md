@@ -1,8 +1,8 @@
 # NATS client for Blood
 
 A [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue groups, headers,
-request/reply, JetStream, key-value and object stores, over one connection that any number of tasks
-can share. Tested with Blood 0.0.25
+request/reply, JetStream, key-value and object stores, and services, over one connection that any
+number of tasks can share. Tested with Blood 0.0.25
 and NATS server 2.11 and 2.15. [ROADMAP.md](ROADMAP.md) lists what is still missing compared with the
 Go client.
 
@@ -33,7 +33,7 @@ The program must provide tasks, for example `provide { std.tasks.PoolTasks } { .
 | `sub.next`, `sub.next_timeout`, `sub.try_next` | Waits; waits up to a limit; only checks. `next` returns `.None` once the subscription has ended. |
 | `conn.request` | Sends a request and waits for one reply. |
 | `conn.flush`, `conn.rtt` | Waits until the server has processed everything queued so far; times a round trip. |
-| `conn.drain` | Ends all subscriptions without losing messages already sent to them. |
+| `conn.drain`, `conn.drain_subscription` | Ends all subscriptions, or one, without losing messages already sent to them. |
 | `conn.next_event`, `conn.try_next_event` | Lost and new connections, server errors, slow subscriptions, shutdown notices. |
 | `conn.reconnect`, `conn.server` | Moves to another server now; shows the current one. |
 | `conn.stats`, `conn.server_info`, `conn.status`, `sub.len`, `sub.dropped` | Looking at the state. |
@@ -129,12 +129,36 @@ let data = files.get("report")?
 
 Both use the same format as other NATS clients.
 
+## Services
+
+A service answers requests, and tools such as `nats service list` can find and monitor it.
+
+```rust
+priv fn work(service: nats.Service) needs { std.sys.Clock } fails { nats.Error } {
+    while service.next() is .Some(request) {
+        match request.endpoint {
+            "echo" => service.respond(move request, request.msg.payload.clone())?,
+            _ => service.refuse(move request, "404", "no such endpoint")?,
+        }
+    }
+}
+
+let config = nats.ServiceConfig { name: "demo", version: "1.0.0", endpoints: [nats.Endpoint { name: "echo" }] }
+let done: Result<(), nats.Error> = conn.serve(config) { service => try work(service) }?
+```
+
+The compiler checks that every request is ended, with `respond`, `refuse` or `done`. Several tasks
+can call `service.next` to handle requests at the same time, and `service.stop` ends the loop after
+what has already arrived. `nats.endpoint_group` puts endpoints under a common prefix. See
+[examples/service.blood](examples/service.blood).
+
 ## Develop
 
 ```sh
 blood test                                   # no NATS server needed
 blood check && blood lint
 blood run examples.hello.main -- nats://127.0.0.1:4222
+blood run examples.service.main -- nats://127.0.0.1:4222 60     # serve for a minute
 blood run examples.reconnect.main -- nats://127.0.0.1:4222 30   # restart the server meanwhile
 ```
 

@@ -42,7 +42,7 @@ Each phase ends usable, tested in memory and against real servers.
 | 4 | JetStream (**done**) | Stream and consumer management, publish with acks (one at a time or many), pull consumers (fetch, continuous), all ack types, ordered and push consumers |
 | 5 | Key-value (**done**) | Get, put, create, update, delete, purge, history, watch, keys, TTLs |
 | 6 | Object store (**done**) | Chunked put and get, digests, links, metadata, watch, seal |
-| 7 | Services | The `micro` framework: endpoints, groups, discovery, stats |
+| 7 | Services (**done**) | The `micro` framework: endpoints, groups, discovery, stats |
 | 8 | WebSocket | `ws://` and `wss://`, compression, custom headers, proxy path |
 
 Phases 5 and 6 build on 4. Phase 7 needs only 1. Phase 3 can move earlier if you need a hosted

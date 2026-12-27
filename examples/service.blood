@@ -1,0 +1,128 @@
+/// Runs a service, sends it requests and checks the answers:
+/// `blood run examples.service.main -- nats://127.0.0.1:4222`.
+/// With a number of seconds after the URL it then keeps serving, so that you can try
+/// `nats service list`, `nats service stats calc` and `nats request math.add "1 2"`.
+namespace examples.service
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn wait() -> std.time.Duration { std.time.seconds(5) }
+
+priv fn config() -> nats.ServiceConfig {
+    let math = nats.endpoint_group("math", [
+        nats.Endpoint { name: "add" },
+        nats.Endpoint { name: "count-to", subject: "count.*", metadata: Map.new() },
+    ])
+    math.push(nats.Endpoint { name: "whoami", sharing: .Everyone })
+    nats.ServiceConfig { name: "calc", version: "1.2.3", description: "Adds numbers", endpoints: math }
+}
+
+priv fn add(text: str) -> Option<i64> {
+    let parts = text.split(" ")
+    if parts.len() != 2 { return .None }
+    let numbers: Option<(i64, i64)> = try { .Some((std.num.parse_i64(parts[0])?, std.num.parse_i64(parts[1])?)) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(n) = numbers else { return .None }
+    .Some(n.0 + n.1)
+}
+
+/// Handles requests until the service stops. Run it in several tasks to handle more at once.
+priv fn work(s: nats.Service) -> Result<(), nats.Error> needs { std.sys.Clock } {
+    try {
+        while s.next() is .Some(r) {
+            match r.endpoint {
+                "add" => if add(r.msg.text() ?? "") is .Some(sum) {
+                    s.respond(move r, "$sum")?
+                } else {
+                    s.refuse(move r, "400", "send two numbers")?
+                },
+                "count-to" => {
+                    let last = std.num.parse_u64(r.msg.subject.replace("math.count.", "")) ?? 0
+                    let sent: Result<(), nats.Error> = try { for i in 1..=last { s.send(r, "$i")? } }
+                    s.done(move r)
+                    sent?
+                }
+                _ => s.respond(move r, s.id())?,
+            }
+        }
+    }
+}
+
+priv fn all_ok(results: Vec<Result<(), nats.Error>>) fails { nats.Error } { for r in results { if r is .Err(err) { fail err.clone() } } }
+
+priv fn check(c: nats.Conn, s: nats.Service) -> Result<(), nats.Error> needs { std.sys.Stdio } {
+    let checked = try calls(c, s)
+    let stopped = try s.stop()
+    try all_ok([checked, stopped])
+}
+
+priv fn calls(c: nats.Conn, s: nats.Service) needs { std.sys.Stdio } fails { nats.Error } {
+    let five = c.request("math.add", "2 3", wait())?
+    assert (five.text() ?? "") == "5" && five.service_error() is .None
+    let refused = c.request("math.add", "2", wait())?
+    assert refused.service_error() == .Some(("400", "send two numbers"))
+    let inbox = c.new_inbox()
+    let answers = c.subscribe(inbox)?
+    let asked = try c.publish("math.count.3", "", nats.PublishOptions { reply: inbox })
+    let got: Vec<str> = []
+    let counted: Result<(), nats.Error> = try { for _ in 0..3 { got.push(answers.next_timeout(wait())?.text() ?? "") } }
+    c.unsubscribe(move answers)
+    asked?
+    counted?
+    assert got == ["1", "2", "3"]
+    say("ok answers, errors and several answers")
+
+    let ping = c.request(nats.service_subject(.Ping, "calc", s.id()), "", wait())?
+    assert (ping.text() ?? "").contains("io.nats.micro.v1.ping_response")
+    let info = c.request(nats.service_subject(.Info, "calc"), "", wait())?
+    assert (info.text() ?? "").contains("\"subject\":\"math.add\"")
+    s.set_data("add", "{\"mood\":\"good\"}")?
+    let stats = c.request(nats.service_subject(.Stats), "", wait())?
+    assert (stats.text() ?? "").contains("\"num_requests\":2,\"num_errors\":1,\"last_error\":\"400:send two numbers\"")
+    assert (stats.text() ?? "").contains("{\"mood\":\"good\"}")
+    assert s.stats()[0].requests == 2 && s.stats()[2].queue == ""
+    s.reset_stats()
+    assert s.stats()[0].requests == 0
+    assert (try s.add_endpoint(nats.Endpoint { name: "x", subject: "$$SRV.x" })) is .Err(.Invalid(_))
+    s.add_endpoint(nats.Endpoint { name: "late" })?
+    assert (c.request("late", "", wait())?.text() ?? "") == s.id()
+    say("ok discovery and statistics")
+}
+
+priv fn run(c: nats.Conn, seconds: u64) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let done: Result<(), nats.Error> = c.serve(config()) { s => {
+        let (one, two, three) = all { work(s), work(s), check(c, s) }
+        try all_ok([one, two, three])
+    } }?
+    done?
+    let gone = try c.request("math.add", "1 1", wait())
+    assert gone is .Err(.NoResponders)
+    say("ok stopping")
+    if seconds > 0 {
+        say("serving for $seconds seconds")
+        let rest: Result<(), nats.Error> = c.serve(config()) { s => {
+            let (outcome, stopped) = all { work(s), stop_after(s, seconds) }
+            try all_ok([outcome, stopped])
+        } }?
+        rest?
+    }
+    say("all good")
+}
+
+priv fn stop_after(s: nats.Service, seconds: u64) -> Result<(), nats.Error> needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.seconds(seconds.to_i64()))
+    try s.stop()
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let (config, rest) = examples.settings()?
+    let seconds: u64 = if rest.len() > 0 { std.num.parse_u64(rest[0]) ?? 0 } else { 0 }
+    let done: Result<(), nats.Error> = provide { std.tasks.PoolTasks } { nats.connect(config) { c => try run(c, seconds) }? }
+    if done is .Err(err) {
+        std.sys.Stdio.eprintln("nats: $err")
+        return 1
+    }
+    0
+}

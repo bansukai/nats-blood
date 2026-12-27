@@ -1,0 +1,28 @@
+/// Names, versions, subjects and groups of services, without a server.
+namespace nats
+
+test "versions follow semver" {
+    for good in ["0.0.0", "1.20.3", "1.0.0-rc.1", "1.0.0-0a+build.007", "1.0.0+x"] { assert is_version(good) }
+    for bad in ["", "1", "1.0", "1.0.0.0", "01.0.0", "1.0.0-", "1.0.0-01", "1.0.0+", "1.0.0-a..b", "v1.0.0", "1.0.0-a_b"] {
+        assert !is_version(bad)
+    }
+}
+
+test "discovery subjects" {
+    assert service_subject(.Ping) == "$$SRV.PING"
+    assert service_subject(.Info, "calc") == "$$SRV.INFO.calc"
+    assert service_subject(.Stats, "calc", "id") == "$$SRV.STATS.calc.id"
+}
+
+test "groups add a prefix and a default sharing" {
+    let g = endpoint_group("a", endpoint_group("b", [Endpoint { name: "x" }, Endpoint { name: "y", subject: "z.*", sharing: .Everyone }]), .Queue("team"))
+    assert g[0].subject == "a.b.x" && g[0].sharing == .Queue("team")
+    assert g[1].subject == "a.b.z.*" && g[1].sharing == .Everyone
+}
+
+test "service settings are checked" {
+    check_service(ServiceConfig { name: "ok-1", version: "1.0.0" })?
+    assert (try check_service(ServiceConfig { name: "no spaces", version: "1.0.0" })) is .Err(.Invalid(_))
+    assert (try check_service(ServiceConfig { name: "x", version: "one" })) is .Err(.Invalid(_))
+    assert (try check_service(ServiceConfig { name: "x", version: "1.0.0", api_prefix: "a.>" })) is .Err(.Invalid(_))
+}

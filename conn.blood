@@ -194,10 +194,26 @@ priv fn queue_publish(mut st: State, subject: str, reply: str, headers: Vec<Head
 
 /// Subscribes to `subject`, which may use the wildcards `*` and `>`.
 pub fn Conn.subscribe(c: Conn, subject: str, options: SubscribeOptions = SubscribeOptions {}) -> Subscription fails { Error } {
+    let messages = std.sync.Channel.new<Msg>(std.num.max<u64>(options.max_pending_msgs, 1))
+    let meter = new_meter()
+    match move (try add_route(c, messages, meter, subject, options)) {
+        .Ok(key) => Subscription { messages: move messages, meter: move meter, key },
+        .Err(err) => {
+            std.sync.Channel.release(move messages)
+            meter.release()
+            fail err
+        }
+    }
+}
+
+priv fn new_meter() -> Shared<Meter> {
+    Shared.new(Meter { pending_bytes: std.sync.Atomic.new(0), dropped: std.sync.Atomic.new(0) })
+}
+
+/// Has messages for `subject` delivered to a channel, which several subjects may share.
+priv fn add_route(c: Conn, messages: std.sync.Channel<Msg>, meter: Shared<Meter>, subject: str, options: SubscribeOptions) -> std.SlotMap.Key<Route> fails { Error } {
     check_subject(subject, true)?
     if options.queue.len() > 0 { check_queue(options.queue)? }
-    let messages = std.sync.Channel.new<Msg>(std.num.max<u64>(options.max_pending_msgs, 1))
-    let meter = Shared.new(Meter { pending_bytes: std.sync.Atomic.new(0), dropped: std.sync.Atomic.new(0) })
     let added: Result<std.SlotMap.Key<Route>, Error> = c.state.with { mut st => {
         if st.ended is .Some(err) { return .Err(err.clone()) }
         if st.stopping || st.draining { return .Err(.Closed) }
@@ -219,14 +235,7 @@ pub fn Conn.subscribe(c: Conn, subject: str, options: SubscribeOptions = Subscri
         if idle { wake(st) }
         .Ok(key)
     } }
-    match added {
-        .Ok(key) => Subscription { messages: move messages, meter: move meter, key },
-        .Err(err) => {
-            std.sync.Channel.release(move messages)
-            meter.release()
-            fail err
-        }
-    }
+    added?
 }
 
 /// Wire id of a route. 0 is the shared inbox for request replies.
@@ -235,18 +244,38 @@ priv fn sid_of(key: std.SlotMap.Key<Route>) -> u64 { key.raw() + 1 }
 /// Ends a subscription and discards its unread messages.
 pub fn Conn.unsubscribe(c: Conn, move sub: Subscription) {
     let Subscription { messages, meter, key } = move sub
-    c.state.with { mut st => {
-        if st.routes.remove(key) is .Some(route) {
-            end_route(move route)
-            if st.online {
-                let idle = st.tx.is_empty()
-                encode_unsub(mut st.tx, sid_of(key), 0)
-                if idle { wake(st) }
-            }
-        }
-    } }
+    remove_routes(c, [key])
     std.sync.Channel.release(move messages)
     meter.release()
+}
+
+/// Ends subscriptions and closes their channels.
+priv fn remove_routes(c: Conn, keys: Vec<std.SlotMap.Key<Route>>) {
+    c.state.with { mut st => {
+        let idle = st.tx.is_empty()
+        for key in keys {
+            if st.routes.remove(key) is .Some(route) {
+                end_route(move route)
+                if st.online { encode_unsub(mut st.tx, sid_of(key), 0) }
+            }
+        }
+        if idle && !st.tx.is_empty() { wake(st) }
+    } }
+}
+
+/// Stops a subscription without losing messages already sent to it: they can still be read, and
+/// after them `next` returns `.None`. Give the subscription back as usual afterwards.
+pub fn Conn.drain_subscription(c: Conn, sub: Subscription, timeout: std.time.Duration) fails { Error } { drain_routes(c, [sub.key], timeout)? }
+
+priv fn drain_routes(c: Conn, keys: Vec<std.SlotMap.Key<Route>>, timeout: std.time.Duration) fails { Error } {
+    enqueue(c) { mut st => {
+        if !st.online { return .Err(.Disconnected) }
+        for key in keys { if st.routes.contains(key) { encode_unsub(mut st.tx, sid_of(key), 0) } }
+        .Ok(())
+    } }?
+    // Everything sent before the server saw this has arrived when it answers.
+    c.flush(timeout)?
+    remove_routes(c, keys)
 }
 
 priv fn end_route(move route: Route) {
