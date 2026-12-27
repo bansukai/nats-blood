@@ -127,3 +127,8 @@ With `-js` after `nats:2.15`, the server also suits `examples.jetstream.main` an
 `examples.jetstream_reconnect.main`, which reads and writes while you restart the server.
 
 It also takes `--ca FILE`, `--creds FILE`, `--nkey FILE` and `--tls-first`.
+
+## License
+
+[Apache License 2.0](LICENSE). Copyright 2026 Rei Roldan. This is an independent client, not an
+official NATS project; its behaviour follows nats.go, which has the same license.
