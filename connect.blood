@@ -11,19 +11,20 @@ namespace nats
 /// [[Event]].
 pub fn connect<T>(config: Config, body: (Conn) -> T from { body } fails E) -> T needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, E } {
     let inbox = new_inbox()?
+    let secret = random_32()?
     let pool = new_pool(config)?
     let first: Option<Link> = match move (try first_link(mut pool, config)) {
         .Ok(link) => .Some(link),
         .Err(err) => if config.retry_first_connect { .None } else { fail err },
     }
-    let c = new_conn(config, inbox)
+    let c = new_conn(config, inbox, secret)
     defer release_conn(move c)
     if first is .Some(link) { c.state.with { mut st => go_online(mut st, link) } }
     let start = std.sync.Mutex.new(move first)
     defer drop_link(std.sync.Mutex.into_inner(move start))
     scope {
         let io = fork { run_io(c, config, pool, start) }
-        defer stop(c, move io)
+        defer stop(c, move io, config.close_timeout)
         body(c)?
     }
 }
@@ -84,21 +85,29 @@ priv struct Hello {
 priv fn handshake(mut w: Wire, config: Config, server: Server, deadline: u64) -> Hello needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     try { std.sys.Net.set_nonblocking(w.fd, true)? } catch { err => fail io_error(err) }
     let name = if server.tls_name.len() > 0 { server.tls_name } else { server.host }
+    // Whoever says which certificates to trust wants them checked.
+    let wants_tls = config.tls.required || config.tls.roots.len() > 0 || server.tls
     // A WebSocket is encrypted from the start or not at all.
-    if config.tls.handshake_first || (server.websocket && (server.tls || config.tls.required)) { start_tls(mut w, name, config.tls, deadline)? }
+    if config.tls.handshake_first || (server.websocket && wants_tls) { start_tls(mut w, name, config.tls, deadline)? }
     if server.websocket { start_web(mut w, server, config.web, deadline)? }
     let h = Hello { info: ServerInfo {}, rx: std.bytes.Bytes.new(), rx_pos: 0 }
     let .Info(info) = read_frame(mut w, mut h, deadline)? else { fail .Protocol("server did not start with INFO") }
     h.info = info
-    let encrypt = config.tls.required || server.tls || h.info.tls_required
+    let encrypt = wants_tls || h.info.tls_required
     if encrypt && !server.websocket && w.tls is .None {
         if !h.info.tls_required && !h.info.tls_available { fail .Tls("server does not offer TLS") }
         // Anything here was sent unencrypted, perhaps by someone in between.
         if h.rx.len() > h.rx_pos { fail .Protocol("server sent data before starting TLS") }
         start_tls(mut w, name, config.tls, deadline)?
+        // Someone in between may have added servers of their own to what came unencrypted, and we
+        // would log in to those. Newer servers send the list again after the login.
+        h.info.connect_urls = []
     }
     let sig: str = ""
-    if config.creds is .Some(creds) { sig = sign_nonce(creds, h.info.nonce)? }
+    if config.creds is .Some(creds) && !has_login(server) {
+        // A server without logins sends no challenge and ignores a JWT.
+        if h.info.nonce.len() > 0 || creds.jwt.len() == 0 { sig = sign_nonce(creds, h.info.nonce)? }
+    }
     let tx = std.bytes.Bytes.new()
     defer tx.zeroize()
     encode_connect(mut tx, config, server, w.tls is .Some(_), sig)?
@@ -140,7 +149,7 @@ priv fn new_inbox() -> str needs { std.sys.Random } fails { Error } {
     s
 }
 
-priv fn new_conn(config: Config, inbox: str) -> Conn {
+priv fn new_conn(config: Config, inbox: str, secret: [u8; 32]) -> Conn {
     Conn {
         state: std.sync.Mutex.new(State {
             waker: .None,
@@ -157,7 +166,12 @@ priv fn new_conn(config: Config, inbox: str) -> Conn {
             waiters: std.SlotMap.new<Waiter>(),
             inbox: inbox.clone(),
             inbox_ready: false,
+            asked: 0,
+            told: 0,
+            denied: [],
             inboxes: 0,
+            secret,
+            pins: Map.new(),
             pings: 0,
             pongs: 0,
             stats: Stats {},
@@ -167,6 +181,7 @@ priv fn new_conn(config: Config, inbox: str) -> Conn {
         }),
         events: std.sync.Channel.new<Event>(MAX_EVENTS),
         room: std.sync.Channel.new<()>(1),
+        never: std.sync.Channel.new<()>(1),
         max_queued: config.max_queued_bytes,
     }
 }
@@ -179,7 +194,7 @@ priv fn release_waker(move w: Option<std.sys.Waker>) {
 }
 
 priv fn release_conn(move c: Conn) {
-    let Conn { state, events, room, .. } = move c
+    let Conn { state, events, room, never, .. } = move c
     let st = std.sync.Mutex.into_inner(move state)
     let State { waker, routes, requests, waiters, .. } = move st
     release_waker(move waker)
@@ -188,6 +203,7 @@ priv fn release_conn(move c: Conn) {
     waiters.into_values().drain_with(fail_waiter)
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move room)
+    std.sync.Channel.release(move never)
 }
 
 /// Wakes everyone waiting on the connection.
@@ -207,12 +223,30 @@ priv fn fail_waiter(move w: Waiter) {
     end_waiter(move w)
 }
 
-/// Lets the I/O task finish sending, then waits for it.
-priv fn stop(c: Conn, move io: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
-    c.state.with { mut st => {
+/// Lets the I/O task finish sending, then waits for it. It may be stuck on a server that doesn't
+/// answer, so it is cancelled if there is nothing to send or no time left.
+priv fn stop(c: Conn, move io: std.tasks.Task<(), std.tasks.NoError>, limit: std.time.Duration) needs { std.tasks.Tasks, std.sys.Clock } {
+    let useless = c.state.with { mut st => {
         st.stopping = true
         wake(st)
+        !st.online && st.tx.is_empty()
     } }
+    if useless {
+        io.cancel()
+        return
+    }
+    // The task normally keeps to the limit by itself, so give it a moment more.
+    let until = std.u64.saturating_add(deadline_after(limit), 250_000_000)
+    loop {
+        // Nobody reads events any more, and the channel closes when the task is done.
+        let left = std.num.min<u64>(std.u64.saturating_sub(until, std.sys.Clock.now()), LONGEST_WAIT_NS)
+        let got = c.events.recv_timeout(left)
+        if got is .Err(.Closed) { break }
+        if expired(until) {
+            io.cancel()
+            return
+        }
+    }
     io.join_ok()
 }
 

@@ -630,6 +630,13 @@ priv fn unbase64(text: str) -> Vec<u8> fails { Error } {
     std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Error.Protocol("server sent invalid base64") }
 }
 
+/// The server adds its headers after those of the publisher, who may have used the same names.
+priv fn last_header(msg: Msg, name: str) -> str {
+    let value: str = ""
+    for h in msg.headers { if h.name == name { value = h.value.clone() } }
+    value
+}
+
 /// Turns a direct reply, whose details are in headers, into the stored message.
 priv fn read_direct(msg: Msg) -> StoredMsg fails { Error } {
     if msg.status == 404 { fail .Api { code: 404, err_code: 10037, description: "no message found" } }
@@ -640,12 +647,12 @@ priv fn read_direct(msg: Msg) -> StoredMsg fails { Error } {
             headers.push(h.clone())
         }
     }
-    let time: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(msg.header("Nats-Time-Stamp") ?? "")?) } catch {
+    let time: Option<std.time.Timestamp> = try { .Some(std.time.parse_rfc3339(last_header(msg, "Nats-Time-Stamp"))?) } catch {
         std.Malformed { .. } => .None
     }
     StoredMsg {
-        subject: msg.header("Nats-Subject") ?? "",
-        seq: std.num.parse_u64(msg.header("Nats-Sequence") ?? "") ?? 0,
+        subject: last_header(msg, "Nats-Subject"),
+        seq: std.num.parse_u64(last_header(msg, "Nats-Sequence")) ?? 0,
         headers,
         payload: msg.payload.clone(),
         time: time ?? NO_TIME,

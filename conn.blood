@@ -54,7 +54,8 @@ pub struct SubscribeOptions {
     pub max_msgs: u64 = 0,
     /// Unread messages to keep; newer ones are dropped once it is full.
     pub max_pending_msgs: u64 = 65_536,
-    /// Unread payload bytes to keep; newer messages are dropped once it is full.
+    /// Unread bytes to keep, with headers and subjects, where each header counts 64 bytes extra;
+    /// newer messages are dropped once it is full. A single message always fits.
     pub max_pending_bytes: u64 = 67_108_864,
 }
 
@@ -101,8 +102,17 @@ priv linear struct State {
     waiters: std.SlotMap<Waiter>,
     inbox: str,
     inbox_ready: bool,
+    /// Bytes in `tx` from callers with a time limit, and from those without. See `enqueue`.
+    asked: u64,
+    told: u64,
+    /// Subjects the server lately refused to publish to; see `was_denied`.
+    denied: Vec<str>,
     /// Handed out by [[Conn.new_inbox]].
     inboxes: u64,
+    /// Makes inbox names that nobody can guess from others.
+    secret: [u8; 32],
+    /// Pins that [[JetStream.fetch]] holds, by stream, consumer and group.
+    pins: Map<str, Pin>,
     pings: u64,
     pongs: u64,
     stats: Stats,
@@ -117,6 +127,8 @@ pub struct Conn {
     priv events: std.sync.Channel<Event>,
     /// Signals that queued data has gone out.
     priv room: std.sync.Channel<()>,
+    /// Never gets anything: for pauses that end early if the task is cancelled.
+    priv never: std.sync.Channel<()>,
     priv max_queued: u64,
 }
 
@@ -128,6 +140,9 @@ pub struct Subscription {
 }
 
 // Queueing work
+
+priv const NO_LIMIT: u64 = std.u64.MAX
+priv const PAUSE_NS: u64 = 10_000_000
 
 priv fn wake(st: State) {
     if st.waker is .Some(w) { w.wake() }
@@ -144,29 +159,65 @@ priv fn lost_reason(c: Conn) -> Error {
 }
 
 /// Runs `write` on the output buffer once there is room. The I/O task only needs waking when the
-/// buffer was empty: otherwise it already knows there is work.
-priv fn enqueue(c: Conn, write: (mut State) -> Result<(), Error> from { write }) fails { Error } {
+/// buffer was empty: otherwise it already knows there is work. Waits up to `limit` nanoseconds, or
+/// without end if that is `NO_LIMIT`, and returns how much of that is left.
+///
+/// Callers with a limit and those without have a share each that the other kind can't take: an
+/// eighth on top of a full buffer, but at least one message.
+priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> from { write }) -> u64 fails { Error } {
+    let asks = limit != NO_LIMIT
+    let left = limit
+    let step: u64 = 1_000_000
+    // The end of each wait is a little late, so don't make too many.
+    let longest = std.num.clamp<u64>(limit / 100, 4_000_000, 20_000_000)
     loop {
         let queued: Result<bool, Error> = c.state.with { mut st => {
+            let full = st.tx.len() >= c.max_queued && !st.tx.is_empty()
+            let own = if asks { st.asked } else { st.told }
             if st.ended is .Some(err) {
                 .Err(err.clone())
             } else if st.stopping {
                 .Err(.Closed)
-            } else if st.tx.len() >= c.max_queued && !st.tx.is_empty() {
-                if st.online { .Ok(false) } else { .Err(.Disconnected) }
+            } else if full && !st.online {
+                .Err(.Disconnected)
+            } else if full && own > 0 && own >= c.max_queued / 8 {
+                .Ok(false)
             } else {
                 let idle = st.tx.is_empty()
+                let before = st.tx.len()
                 let wrote = write(mut st)
+                let n = st.tx.len() - before
+                if asks { st.asked += n } else { st.told += n }
                 if idle { wake(st) }
                 match move wrote { .Ok(_) => .Ok(true), .Err(err) => .Err(err) }
             }
         } }
-        if queued? { return }
+        if queued? { return left }
         // Several publishers may be waiting for one signal, so look again soon in any case.
         // In a cancelled task the wait returns at once, so give up instead of spinning.
-        let _ = c.room.recv_timeout(10_000_000)
+        if asks {
+            if left == 0 { fail .Timeout("too much is queued") }
+            let wait = std.num.min<u64>(step, left)
+            let _ = c.never.recv_timeout(wait)
+            left -= wait
+            step = std.num.min<u64>(step * 2, longest)
+        } else {
+            let _ = c.room.recv_timeout(PAUSE_NS)
+        }
         if std.tasks.scope_cancelled() { fail .Closed }
     }
+}
+
+/// Forgets an earlier refusal, before publishing to `subject` and asking [[was_denied]].
+priv fn forget_denied(c: Conn, subject: str) {
+    c.state.with { mut st => { if st.denied.contains(subject) { st.denied = [d.clone() for d in st.denied if d != subject] } } }
+}
+
+/// Whether the server refused what was just published to `subject`. There is no reply to that, only
+/// an error message, which has arrived once the server answers a PING.
+priv fn was_denied(c: Conn, subject: str, limit: u64) -> bool {
+    if (try flush_within(c, limit)) is .Err(_) { return false }
+    c.state.with { mut st => st.denied.contains(subject) }
 }
 
 // Publishing
@@ -175,7 +226,7 @@ priv fn enqueue(c: Conn, write: (mut State) -> Result<(), Error> from { write })
 pub fn Conn.publish(c: Conn, subject: str, payload: [u8], options: PublishOptions = PublishOptions {}) fails { Error } {
     check_subject(subject, false)?
     if options.reply.len() > 0 { check_subject(options.reply, false)? }
-    enqueue(c) { mut st => try queue_publish(mut st, subject, options.reply, options.headers, payload) }?
+    let _ = enqueue(c, NO_LIMIT) { mut st => try queue_publish(mut st, subject, options.reply, options.headers, payload) }?
 }
 
 /// Answers a message that has a reply subject.
@@ -269,14 +320,21 @@ priv fn remove_routes(c: Conn, keys: Vec<std.SlotMap.Key<Route>>) {
 pub fn Conn.drain_subscription(c: Conn, sub: Subscription, timeout: std.time.Duration) fails { Error } { drain_routes(c, [sub.key], timeout)? }
 
 priv fn drain_routes(c: Conn, keys: Vec<std.SlotMap.Key<Route>>, timeout: std.time.Duration) fails { Error } {
-    enqueue(c) { mut st => {
+    let queued = try enqueue(c, nanos(timeout)) { mut st => {
         if !st.online { return .Err(.Disconnected) }
         for key in keys { if st.routes.contains(key) { encode_unsub(mut st.tx, sid_of(key), 0) } }
         .Ok(())
-    } }?
+    } }
+    let left = match queued {
+        .Ok(left) => left,
+        .Err(err) => {
+            if err is .Timeout(_) { remove_routes(c, keys) }
+            fail err.clone()
+        }
+    }
     // Everything sent before the server saw this has arrived when it answers. Without an answer the
     // subscriptions end all the same, as nothing more will come.
-    let flushed = try c.flush(timeout)
+    let flushed = try flush_within(c, left)
     remove_routes(c, keys)
     flushed?
 }
@@ -296,7 +354,7 @@ priv fn taken(s: Subscription, size: u64) {
 /// read, so `while sub.next() is .Some(msg)` reads everything.
 pub fn Subscription.next(s: Subscription) -> Option<Msg> {
     let got: Option<Msg> = try { .Some(s.messages.recv()?) } catch { std.sync.ChannelClosed => .None }
-    if got is .Some(msg) { taken(s, msg.payload.len()) }
+    if got is .Some(msg) { taken(s, weight_of(msg)) }
     got
 }
 
@@ -305,14 +363,14 @@ pub fn Subscription.next_timeout(s: Subscription, timeout: std.time.Duration) ->
     let got = s.messages.recv_timeout(nanos(timeout))
     if got is .Err(.Closed) { fail .SubscriptionEnded }
     let .Some(msg) = got.ok() else { fail .Timeout("no message in time") }
-    taken(s, msg.payload.len())
+    taken(s, weight_of(msg))
     msg
 }
 
 /// The next message if one has already arrived.
 pub fn Subscription.try_next(s: Subscription) -> Option<Msg> {
     let got = s.messages.try_recv().ok()
-    if got is .Some(msg) { taken(s, msg.payload.len()) }
+    if got is .Some(msg) { taken(s, weight_of(msg)) }
     got
 }
 
@@ -326,7 +384,9 @@ pub fn Subscription.dropped(s: Subscription) -> u64 { s.meter.with { m => m.drop
 
 /// Waits until the server has processed everything queued before this call. Fails with
 /// `Disconnected` if the connection is lost meanwhile, as some messages may be lost with it.
-pub fn Conn.flush(c: Conn, timeout: std.time.Duration) fails { Error } {
+pub fn Conn.flush(c: Conn, timeout: std.time.Duration) fails { Error } { flush_within(c, nanos(timeout))? }
+
+priv fn flush_within(c: Conn, limit: u64) fails { Error } {
     let done = std.sync.Channel.new<()>(1)
     defer std.sync.Channel.release(move done)
     let added: Result<std.SlotMap.Key<Waiter>, Error> = c.state.with { mut st => {
@@ -339,7 +399,7 @@ pub fn Conn.flush(c: Conn, timeout: std.time.Duration) fails { Error } {
         .Ok(key)
     } }
     let key = added?
-    match done.recv_timeout(nanos(timeout)) {
+    match done.recv_timeout(limit) {
         .Ok(_) => (),
         .Err(why) => {
             c.state.with { mut st => { if st.waiters.remove(key) is .Some(w) { end_waiter(move w) } } }
@@ -366,13 +426,29 @@ pub fn Conn.rtt(c: Conn, timeout: std.time.Duration) -> std.time.Duration needs 
 /// tasks can answer what they have left. If the server doesn't confirm in time, this fails, but the
 /// subscriptions end anyway.
 pub fn Conn.drain(c: Conn, timeout: std.time.Duration) fails { Error } {
-    enqueue(c) { mut st => {
+    let queued = try enqueue(c, nanos(timeout)) { mut st => {
         if !st.online { return .Err(.Disconnected) }
         st.draining = true
         for key in st.routes.keys_view() { encode_unsub(mut st.tx, sid_of(key), 0) }
         .Ok(())
-    } }?
-    let flushed = try c.flush(timeout)
+    } }
+    let left = match queued {
+        .Ok(left) => left,
+        .Err(err) => {
+            if err is .Timeout(_) {
+                c.state.with { mut st => {
+                    st.draining = true
+                    let idle = st.tx.is_empty()
+                    // Room or not, or the server would go on sending what nobody reads.
+                    if st.online { for key in st.routes.keys_view() { encode_unsub(mut st.tx, sid_of(key), 0) } }
+                    end_routes(mut st)
+                    if idle && !st.tx.is_empty() { wake(st) }
+                } }
+            }
+            fail err.clone()
+        }
+    }
+    let flushed = try flush_within(c, left)
     c.state.with { mut st => end_routes(mut st) }
     flushed?
 }
@@ -384,10 +460,17 @@ priv fn end_routes(mut st: State) {
 // Request/reply
 
 /// Sends a request and waits for the first reply. Fails with `NoResponders` if nobody is
-/// listening, or `Timeout` if nobody answers in time. Any number of tasks can do this at once.
+/// listening, or `Timeout` if nobody answers in time, which includes waiting for room if too much is
+/// queued. Any number of tasks can do this at once.
 pub fn Conn.request(c: Conn, subject: str, payload: [u8], timeout: std.time.Duration, headers: Vec<Header> = []) -> Msg fails { Error } {
-    let pending = c.start_request(subject, payload, headers)?
-    c.finish_request(move pending, timeout)?
+    check_subject(subject, false)?
+    request_known(c, subject, payload, timeout, headers)?
+}
+
+/// [[Conn.request]] for a subject that is known to be fine.
+priv fn request_known(c: Conn, subject: str, payload: [u8], timeout: std.time.Duration, headers: Vec<Header>) -> Msg fails { Error } {
+    let (pending, left) = begin_request(c, subject, payload, headers, nanos(timeout))?
+    finish_within(c, move pending, left)?
 }
 
 /// A request whose reply is still to come. Finish it with [[Conn.finish_request]].
@@ -400,21 +483,22 @@ pub struct PendingRequest {
 /// [[Conn.publish]], this waits if too much is queued.
 pub fn Conn.start_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header> = []) -> PendingRequest fails { Error } {
     check_subject(subject, false)?
-    begin_request(c, subject, payload, headers)?
+    let (pending, _) = begin_request(c, subject, payload, headers, NO_LIMIT)?
+    pending
 }
 
-/// [[Conn.start_request]] for a subject that is known to be fine.
-priv fn begin_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header>) -> PendingRequest fails { Error } {
+/// Queues a request within `limit`, and returns how much of that is left.
+priv fn begin_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header>, limit: u64) -> (PendingRequest, u64) fails { Error } {
     let answer = std.sync.Channel.new<Msg>(1)
     let added: Option<std.SlotMap.Key<std.sync.Sink<Msg>>> = .None
-    let outcome = try enqueue(c) { mut st => {
+    let outcome = try enqueue(c, limit) { mut st => {
         if !st.inbox_ready {
             // All replies share one subscription.
             if st.online { encode_sub(mut st.tx, "${st.inbox}*", "", 0) }
             st.inbox_ready = true
         }
         let key = st.requests.insert(answer.sink())
-        let queued: Result<(), Error> = try queue_publish(mut st, subject, "${st.inbox}${key.raw()}", headers, payload)
+        let queued: Result<(), Error> = try queue_publish(mut st, subject, "${st.inbox}${inbox_token(st, "r", key.raw())}", headers, payload)
         if queued is .Ok(_) {
             added = .Some(key)
         } else if st.requests.remove(key) is .Some(sink) {
@@ -424,10 +508,23 @@ priv fn begin_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header>
     } }
     let .Some(key) = added else {
         std.sync.Channel.release(move answer)
-        outcome?
+        let _ = outcome?
         fail .Closed
     }
-    PendingRequest { answer: move answer, key }
+    let left: u64 = if outcome is .Ok(n) { n } else { 0 }
+    (PendingRequest { answer: move answer, key }, left)
+}
+
+/// The last part of an inbox. Whoever answers one request sees it, so the number alone would allow
+/// answering others: the rest can only be made here.
+priv fn inbox_token(st: State, kind: str, n: u64) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(st.secret)
+    hash.update("$kind$n")
+    let sum = hash.finish()
+    let out: str = "${n}_"
+    std.enc.push_hex(mut out, sum, 16)
+    out
 }
 
 /// Gives up on a request.
@@ -439,9 +536,13 @@ pub fn Conn.abandon_request(c: Conn, move pending: PendingRequest) {
 
 /// Waits for the reply to a request; see [[Conn.request]].
 pub fn Conn.finish_request(c: Conn, move pending: PendingRequest, timeout: std.time.Duration) -> Msg fails { Error } {
+    finish_within(c, move pending, nanos(timeout))?
+}
+
+priv fn finish_within(c: Conn, move pending: PendingRequest, limit: u64) -> Msg fails { Error } {
     let PendingRequest { answer, key } = move pending
     defer std.sync.Channel.release(move answer)
-    match move answer.recv_timeout(nanos(timeout)) {
+    match move answer.recv_timeout(limit) {
         .Ok(msg) => {
             if msg.status == 503 && msg.payload.len() == 0 { fail .NoResponders }
             msg
@@ -459,7 +560,7 @@ pub fn Conn.new_inbox(c: Conn) -> str {
     c.state.with { mut st => {
         st.inboxes += 1
         // Requests use a single token after the prefix, so these can't collide.
-        "${st.inbox}s.${st.inboxes}"
+        "${st.inbox}s.${inbox_token(st, "s", st.inboxes)}"
     } }
 }
 

@@ -28,7 +28,7 @@ priv fn with_sim(greeting: str, config: Config, body: (Conn, mut Io, mut Wire, s
     link.info = hello.info
     link.rx = hello.rx
     link.rx_pos = hello.rx_pos
-    let c = new_conn(config, "_INBOX.t.")
+    let c = new_conn(config, "_INBOX.t.", [7; 32])
     defer release_conn(move c)
     c.state.with { mut st => go_online(mut st, link) }
     let io = open_io(c)?
@@ -108,7 +108,7 @@ test "a full subscription drops messages, counts them and reports it once" {
         with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
             let few = c.subscribe("few", SubscribeOptions { max_pending_msgs: 1 })?
             defer c.unsubscribe(move few)
-            let small = c.subscribe("small", SubscribeOptions { max_pending_bytes: 3 })?
+            let small = c.subscribe("small", SubscribeOptions { max_pending_bytes: 10 })?
             defer c.unsubscribe(move small)
             let (f, s) = (sid_of(few.key), sid_of(small.key))
             for _ in 0..3 { std.sys.Net.send(far, "MSG few $f 1\r\nx\r\n")? }

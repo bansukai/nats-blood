@@ -26,8 +26,7 @@ pub fn Conn.jetstream(c: Conn, options: JetStreamOptions = JetStreamOptions {}) 
 /// Sends a management request and returns the JSON reply. `op` is the subject after the prefix.
 priv fn api(js: JetStream, op: str, body: str) -> Msg fails { Error } {
     // Some of these subjects end in a filter with wildcards, which is not allowed anywhere else.
-    let pending = begin_request(js.conn, "${js.prefix}.$op", body, [])?
-    let msg = js.conn.finish_request(move pending, js.timeout)?
+    let msg = request_known(js.conn, "${js.prefix}.$op", body, js.timeout, [])?
     check_api_error(parse_json(msg.payload)?.root())?
     msg
 }
@@ -45,6 +44,19 @@ priv fn check_name(name: str, what: str) fails { Error } {
     for b in std.bytes.of_str(name) {
         if b == '.' || b == '*' || b == '>' || b == '/' || b == '\\' { fail .Invalid("$what name contains one of . * > / \\") }
     }
+}
+
+/// `text` without `prefix`. Names from a server may lack the one they should have.
+priv fn after_prefix(text: str, prefix: str) -> str {
+    if text.starts_with(prefix) { text[prefix.len()..].clone() } else { text.clone() }
+}
+
+/// The same, but with requests that don't outlast `deadline`, unless that leaves less than `least`
+/// nanoseconds.
+priv fn hurried(js: JetStream, deadline: u64, least: u64 = 1_000_000_000) -> JetStream from { js } needs { std.sys.Clock } {
+    let left = std.num.max<u64>(std.u64.saturating_sub(deadline, std.sys.Clock.now()), least)
+    let timeout = if left < nanos(js.timeout) { std.time.Duration { ns: left.to_i64() } } else { js.timeout }
+    JetStream { conn: js.conn, prefix: js.prefix.clone(), timeout }
 }
 
 /// A name nobody else uses, without dots.

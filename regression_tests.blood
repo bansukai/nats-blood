@@ -146,6 +146,10 @@ priv enum Fault {
     LostAck,
     /// The first consumer is gone, and asking about it gets no answer.
     LostConsumer,
+    /// The same, and making another one takes longer than a second.
+    SlowConsumer,
+    /// Nobody answers questions about objects.
+    LostLookup,
 }
 
 priv struct FakeJs { subs: Vec<(str, str)>, saved: str, creates: u64, seq: u64 }
@@ -161,9 +165,10 @@ priv fn fake_send(fd: std.os.Fd, f: FakeJs, to: str, reply: str, headers: str, b
     }
 }
 
-priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, reply: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, reply: str, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if reply.len() == 0 { return }
     if subject.contains(".DIRECT.GET.") {
+        if fault == .LostLookup { return }
         if f.saved.len() == 0 {
             fake_send(fd, f, reply, "", "NATS/1.0 404 Message Not Found\r\n\r\n", "")?
         } else {
@@ -178,9 +183,10 @@ priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, re
         fake_send(fd, f, reply, "", "", "{\"success\":true,\"purged\":1}")?
     } else if subject.contains(".CONSUMER.CREATE.") {
         f.creates += 1
+        if fault == .SlowConsumer && f.creates > 1 { std.sys.Clock.sleep(std.time.millis(1_300)) }
         fake_send(fd, f, reply, "", "", "{\"stream_name\":\"S\",\"name\":\"c${f.creates}\",\"num_pending\":1,\"config\":{\"name\":\"c${f.creates}\"}}")?
     } else if subject.contains(".CONSUMER.MSG.NEXT.") {
-        if fault == .LostConsumer && f.creates == 1 {
+        if fault != .LostAck && f.creates == 1 {
             fake_send(fd, f, reply, "", "NATS/1.0 503\r\n\r\n", "")?
         } else {
             fake_send(fd, f, reply, "$$JS.ACK.S.c.1.1.1.1700000000000000000.0", "", "x")?
@@ -189,7 +195,7 @@ priv fn fake_answer(fd: std.os.Fd, mut f: FakeJs, fault: Fault, subject: str, re
 }
 
 /// Serves one client. Returns everything it sent.
-priv fn fake_js(listener: std.os.Fd, fault: Fault) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+priv fn fake_js(listener: std.os.Fd, fault: Fault) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.send(fd, "INFO {\"max_payload\":1000000,\"headers\":true}\r\n")?
@@ -220,14 +226,14 @@ priv fn fake_js(listener: std.os.Fd, fault: Fault) -> str needs { std.sys.Net } 
     got.to_str()?
 }
 
-priv fn with_fault(fault: Fault, body: (JetStream) -> str from { body }) -> (str, str)
+priv fn with_fault(fault: Fault, timeout: std.time.Duration, body: (JetStream) -> str from { body }) -> (str, str)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     scope {
         let server = fork { fake_js(listener, fault) ?? "(server failed)" }
-        let got: Result<str, Error> = try connect(Config { servers: [Server { port }] }) { c => body(c.jetstream(JetStreamOptions { timeout: std.time.millis(200) })) }
+        let got: Result<str, Error> = try connect(Config { servers: [Server { port }] }) { c => body(c.jetstream(JetStreamOptions { timeout })) }
         let seen = server.join_ok()
         (got?, seen)
     }
@@ -235,7 +241,7 @@ priv fn with_fault(fault: Fault, body: (JetStream) -> str from { body }) -> (str
 
 test "a lost confirmation does not destroy the new object" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
-        let (outcome, seen) = with_fault(.LostAck) { js => {
+        let (outcome, seen) = with_fault(.LostAck, std.time.millis(200)) { js => {
             let put = try ObjectStore { js, bucket: "b" }.put("report", "data")
             if put is .Err(err) { "$err" } else { "stored" }
         } }?
@@ -247,7 +253,7 @@ test "a lost confirmation does not destroy the new object" {
 
 test "an ordered reader recovers when its consumer can't be looked up" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
-        let (outcome, seen) = with_fault(.LostConsumer) { js => {
+        let (outcome, seen) = with_fault(.LostConsumer, std.time.millis(200)) { js => {
             let got: Result<str, Error> = try {
                 let o = js.ordered("S")?
                 let m = try o.next()
@@ -293,7 +299,626 @@ test "messages are read past odd headers and subjects" {
     assert m.header("k") == .Some("v") && m.header("b") is .Some(_) && m.headers.len() == 2 && m.text()? == "x"
 }
 
-test "a renamed object remembers its other name" {
-    for name in ["plain", "é ?/>\n"] { assert unbase64_name(std.enc.base64_str(name, .Url)) == name }
-    assert unbase64_name("!") == ""
+test "names of objects survive as subjects" {
+    for name in ["plain", "é ?/>\n"] { assert name_in(meta_subject("b", name)) == .Some(name.clone()) }
+    assert name_in("$$O.b.M.!") is .None && name_in("$$O.b.M.") is .None
+}
+
+test "an upload that can't look up the old object leaves nothing behind" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let (outcome, seen) = with_fault(.LostLookup, std.time.millis(200)) { js => {
+            let put = try ObjectStore { js, bucket: "b" }.put("report", "data")
+            if put is .Err(err) { "$err" } else { "stored" }
+        } }?
+        assert outcome.contains("Timeout") && !seen.contains("PUB $$O.b.M.")
+        assert !seen.contains("PUB $$O.b.C.") || seen.contains("STREAM.PURGE")
+    }
+}
+
+test "short waits do not keep a reader from starting over on a slow server" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let (outcome, seen) = with_fault(.SlowConsumer, std.time.seconds(5)) { js => {
+            let got: Result<str, Error> = try {
+                let o = js.ordered("S")?
+                let text: str = "nothing"
+                for _ in 0..12 {
+                    if (try o.next_timeout(std.time.millis(300))) is .Ok(m) {
+                        text = m.text() ?? ""
+                        break
+                    }
+                }
+                o.stop()
+                text
+            }
+            match got { .Ok(text) => text.clone(), .Err(err) => "$err" }
+        } }?
+        assert outcome == "x"
+        // Every consumer is deleted again, also those whose confirmation came too late.
+        assert seen.split(".CONSUMER.CREATE.").len() == seen.split(".CONSUMER.DELETE.").len()
+    }
+}
+
+// Hostile peers
+
+/// What the reader takes for its pin after a message with these headers.
+priv fn pin_after(block: str) -> Option<str> fails { Error } {
+    let .Some((.Message(m), _)) = parse_frame(std.bytes.of_str("HMSG a 1 $$JS.ACK.x ${block.len()} ${block.len() + 1}\r\n${block}x\r\n"), 0)? else { fail .Protocol("no message") }
+    assert pin_of(m, PriorityOptions {}) is .None
+    pin_of(m, PriorityOptions { group: "g" })
+}
+
+test "a pin counts only if the server gave it" {
+    let real = "Nats-Pin-Id: real\r\n\r\n"
+    let forged = "Nats-Pin-Id: forged\r\n"
+    assert pin_after("NATS/1.0\r\n$forged$real")? == .Some("real")
+    // The server cuts off two bytes and goes on right there, wherever that is.
+    for start in ["NATS/1.0\r\n${forged}X: ab", "NATS/1.0\r\nNats-Pin-Id: ", "NATS/1.0\r\n${forged}ab", "NATS/1.0", "XXXX\r\n", "XX", ""] {
+        assert pin_after("$start$real")? == .Some("real")
+    }
+    // Nothing that would break or bloat our next request.
+    for bad in ["a b", "a\u{1}b", "a\"b", "a\\b", std.text.from_utf8_lossy(Vec.filled<u8>(60_000, 'x'))] {
+        assert pin_after("NATS/1.0\r\nNats-Pin-Id: $bad\r\n\r\n")? is .None
+    }
+    let refused = Msg { subject: "a", reply: "", headers: [], status: 400, description: "Bad Request - Not a Pinned Client Priority consumer", payload: [], sid: 1 }
+    assert read_note(refused) == .PinRefused
+}
+
+test "tasks keep the newest pin" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut _io, _near, _far => {
+            let js = c.jetstream()
+            learn_pin(js, "p", "old", 1)
+            learn_pin(js, "p", "new", 5)
+            // Both come late: a message with the old pin, and a refusal of it.
+            learn_pin(js, "p", "old", 2)
+            forget_pin(js, "p", "old")
+            assert known_pin(js, "p") == "new"
+            forget_pin(js, "p", "new")
+            assert known_pin(js, "p") == ""
+        } }?
+    }
+}
+
+test "flow control only answers to its own subjects" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut _io, _near, _far => {
+            let sub = c.subscribe("x")?
+            let p = Pushed { js: c.jetstream(), sub: move sub, heartbeat: std.time.seconds(0), flow: ".S.c.", quiet_until: std.sync.Atomic.new(0) }
+            assert is_flow(p, "$$JS.FC.S.c.Xy12") && is_flow(p, "$$JS.FC.domain.hash.S.c.Xy12")
+            for bad in ["", "$$JS.API.STREAM.DELETE.S", "$$JS.API.STREAM.DELETE.S.c.x", "$$JS.FC.T.c.x", "$$JS.FC.S.c.x y"] { assert !is_flow(p, bad) }
+            p.stop()
+        } }?
+    }
+}
+
+test "a direct answer counts only as far as the server wrote it" {
+    let headers: Vec<Header> = [Header { name: "Nats-Sequence", value: "1" }, Header { name: "Nats-Subject", value: "forged" }, Header { name: "Nats-Stream", value: "S" }, Header { name: "Nats-Subject", value: "real" }, Header { name: "Nats-Sequence", value: "7" }]
+    let m = read_direct(Msg { subject: "_INBOX", reply: "", headers, status: 0, description: "", payload: [], sid: 1 })?
+    assert m.seq == 7 && m.subject == "real"
+}
+
+test "a stream from the end of time does not crash a reader" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut _io, _near, _far => {
+            let js = c.jetstream()
+            let info = read_stream_info(parse_json("{\"created\":\"2262-04-11T23:47:16Z\",\"config\":{\"name\":\"S\"},\"state\":{}}")?.root())?
+            let o = idle_ordered(js, "S", OrderedOptions {})
+            let end = std.time.Timestamp { ns: std.i64.MAX }
+            o.consumer_made = .Some(end)
+            o.seen_at = .Some(end)
+            assert !is_new_stream(mut o, info)
+            o.stop()
+        } }?
+    }
+}
+
+priv fn old_stream(last: u64) -> StreamInfo fails { Error } {
+    read_stream_info(parse_json("{\"created\":\"2026-01-01T00:00:00Z\",\"config\":{\"name\":\"S\"},\"state\":{\"last_seq\":$last}}")?.root())?
+}
+
+test "a reader notices a stream that was emptied but is as old as before" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut _io, _near, _far => {
+            let js = c.jetstream()
+            let (same, more, less) = (old_stream(6)?, old_stream(8)?, old_stream(3)?)
+            // One has read six messages, the other waits for the seventh.
+            for (read, origin) in [(6u64, 0u64), (0, 7)] {
+                let o = idle_ordered(js, "S", OrderedOptions {})
+                o.stream_seq = read
+                if origin > 0 { o.origin = .Some(origin) }
+                assert !is_new_stream(mut o, same)
+                assert !is_new_stream(mut o, more)
+                assert is_new_stream(mut o, less)
+                o.stop()
+            }
+        } }?
+    }
+}
+
+test "short waits notice a silent server" {
+    provide { SimNet } { provide { std.sys.Clock.Live } {
+        with_sim(HELLO, Config {}) { c, mut _io, _near, _far => {
+            let js = c.jetstream()
+            for strict in [true, false] {
+                let r = new_reader(js, "S", "c", ConsumeOptions {}, strict)?
+                r.wanted = 256
+                r.quiet_until = 1
+                let got = try read_next(js, mut r, deadline_after(std.time.millis(5)))
+                let wanted = r.wanted
+                drop_reader(js, move r)
+                assert if strict { got is .Err(.NoHeartbeat) } else { got is .Err(.Timeout(_)) && wanted == 0 }
+            }
+        } }?
+    } }
+}
+
+test "a refused publish is recognized" {
+    assert denied_subject("Permissions Violation for Publish to \"$$JS.API.STREAM.INFO.S\"") == .Some("$$JS.API.STREAM.INFO.S")
+    for text in ["Permissions Violation for Subscription to \"a\"", "Permissions Violation for Publish to \"a", "Slow Consumer", ""] { assert denied_subject(text) is .None }
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            for i in 0..100 { std.sys.Net.send(far, "-ERR 'Permissions Violation for Publish to \"s$i\"'\r\n")? }
+            for _ in 0..3 { let _ = turn(mut io, mut near, c)? }
+            // A server can't make this grow without end.
+            assert c.state.with { mut st => st.denied.contains("s99") && st.denied.len() <= 64 }
+            forget_denied(c, "s99")
+            assert c.state.with { mut st => !st.denied.contains("s99") && st.denied.contains("s98") }
+        } }?
+    }
+}
+
+test "copying does not trust the size of the pieces" {
+    provide { SimNet } {
+        with_sim("INFO {\"version\":\"test\",\"max_payload\":1048576,\"headers\":true}\r\nPONG\r\n", Config {}) { c, mut _io, _near, _far => {
+            let js = c.jetstream()
+            for (size, wanted) in [(1u64, 131_072u64), (2_000, 2_000), (1_048_576, 1_048_576), (1_048_577, 131_072), (std.u64.MAX, 131_072)] { assert sane_chunk_size(js, size) == wanted }
+            c.state.with { mut st => st.info.max_payload = 50_000 }
+            assert sane_chunk_size(js, 131_072) == 50_000
+        } }?
+    }
+}
+
+test "an object can't claim the data of others" {
+    for id in ["", "*", ">", "a.b", "a b", "a\r\n", "\u{7f}"] { assert !valid_id(id) }
+    assert valid_id("Xy3_-") && valid_id("é")
+}
+
+test "a drain that finds no room still tells the server" {
+    provide { SimNet } {
+        with_sim(HELLO, Config { max_queued_bytes: 10 }) { c, mut io, mut near, far => {
+            let sub = c.subscribe("jobs", SubscribeOptions { queue: "workers" })?
+            defer c.unsubscribe(move sub)
+            let _ = turn(mut io, mut near, c)?
+            fill(c)?
+            assert (try c.drain(std.time.millis(20))) is .Err(.Timeout(_))
+            let _ = turn(mut io, mut near, c)?
+            assert received(far)?.contains("UNSUB ${sid_of(sub.key)}\r\n")
+        } }?
+    }
+}
+
+test "tiny headers count for the memory they take" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 1_000 })?
+            defer c.unsubscribe(move sub)
+            let lines: str = ""
+            for _ in 0..10 { lines.push("a:\r\n") }
+            let block = "NATS/1.0\r\n$lines\r\n"
+            for _ in 0..5 { std.sys.Net.send(far, "HMSG a ${sid_of(sub.key)} ${block.len()} ${block.len()}\r\n$block\r\n")? }
+            let _ = turn(mut io, mut near, c)?
+            assert sub.len() == 1 && sub.dropped() == 4
+            assert sub.try_next() is .Some(_)
+            assert sub.meter.with { m => m.pending_bytes.load(.Relaxed) } == 0
+        } }?
+    }
+}
+
+test "a single message fits whatever the limit for unread bytes" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 5 })?
+            defer c.unsubscribe(move sub)
+            for _ in 0..2 { std.sys.Net.send(far, "MSG a ${sid_of(sub.key)} 5\r\n12345\r\n")? }
+            let _ = turn(mut io, mut near, c)?
+            assert sub.len() == 1 && sub.dropped() == 1
+        } }?
+    }
+}
+
+test "long subjects count as unread bytes" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a.*", SubscribeOptions { max_pending_bytes: 1_000 })?
+            defer c.unsubscribe(move sub)
+            let long = std.text.from_utf8_lossy(Vec.filled<u8>(400, 'x'))
+            for line in ["MSG a.$long ${sid_of(sub.key)} 0", "MSG a.b ${sid_of(sub.key)} $long 0"] {
+                for _ in 0..4 { std.sys.Net.send(far, "$line\r\n\r\n")? }
+                let before = sub.dropped()
+                let _ = turn(mut io, mut near, c)?
+                assert sub.len() == 2 && sub.dropped() == before + 2
+                while sub.try_next() is .Some(_) {}
+                assert sub.meter.with { m => m.pending_bytes.load(.Relaxed) } == 0
+            }
+        } }?
+    }
+}
+
+test "requests can only be answered by whoever got them" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let one = c.start_request("a", "")?
+            let started = try c.start_request("a", "")
+            let _ = try turn(mut io, mut near, c)
+            let sent = received(far) ?? ""
+            let inboxes = [line.split(" ")[2].clone() for line in sent.lines() if line.starts_with("PUB a ")]
+            assert inboxes.len() == 2 && c.new_inbox() != c.new_inbox()
+            // Knowing the first, someone tries the number of the second with what they have seen.
+            let seen = inboxes[0].split("_")
+            let number = inboxes[1].split(".")[2].split("_")[0].clone()
+            let guess = "_INBOX.t.${number}_${seen[seen.len() - 1]}"
+            assert guess != inboxes[1]
+            for to in [guess, "_INBOX.t.$number", "_INBOX.t.${number}_"] { std.sys.Net.send(far, "MSG $to 0 4\r\nfake\r\n") ?? () }
+            std.sys.Net.send(far, "MSG ${inboxes[1]} 0 4\r\nreal\r\n") ?? ()
+            let _ = try turn(mut io, mut near, c)
+            c.abandon_request(move one)
+            let two = move started?
+            assert c.finish_request(move two, std.time.millis(1))?.text()? == "real"
+        } }?
+    }
+}
+
+test "headers count as unread bytes" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 100 })?
+            let block = "NATS/1.0\r\nk: 0123456789\r\n\r\n"
+            for _ in 0..3 { std.sys.Net.send(far, "HMSG a ${sid_of(sub.key)} ${block.len()} ${block.len()}\r\n$block\r\n") ?? () }
+            let _ = try turn(mut io, mut near, c)
+            assert sub.len() == 1 && sub.dropped() == 2
+            // Reading makes room again.
+            assert sub.try_next() is .Some(_)
+            std.sys.Net.send(far, "HMSG a ${sid_of(sub.key)} ${block.len()} ${block.len()}\r\n$block\r\n") ?? ()
+            let _ = try turn(mut io, mut near, c)
+            assert sub.len() == 1 && sub.dropped() == 2
+            c.unsubscribe(move sub)
+        } }?
+    }
+}
+
+test "absurd values from a server do not crash" {
+    provide { SimNet } {
+        assert quiet_limit(std.time.Duration { ns: std.i64.MAX }) > std.sys.Clock.now()
+        with_sim(HELLO, Config {}) { c, mut _io, _near, _far => {
+            let js = c.jetstream()
+            for name in ["", "K", "KV_", "é"] {
+                let info = read_stream_info(parse_json("{\"config\":{\"name\":\"$name\"},\"state\":{}}")?.root())?
+                assert open_bucket(js, info).bucket() == after_prefix(name, "KV_")
+                assert object_status(move info).bucket == name
+            }
+        } }?
+    }
+    assert after_prefix("KV_a", "KV_") == "a"
+}
+
+test "trusted certificates mean that TLS is wanted" {
+    provide { SimNet } {
+        let (near, far) = std.sim.SimNet.pair()?
+        let w = new_wire(move near)
+        defer close_wire(move w)
+        defer std.sys.Net.close_quiet(move far)
+        std.sys.Net.send(far, HELLO)?
+        let config = Config { user: "u", password: "secret", tls: TlsConfig { roots: "x" } }
+        assert (try handshake(mut w, config, Server {}, deadline_after(std.time.seconds(1)))) is .Err(.Tls(_))
+        assert received(far)? == ""
+    }
+}
+
+// Logging in
+
+priv fn login_line(config: Config, server: Server) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error, std.sys.IoError, std.Malformed } {
+    let (near, far) = std.sim.SimNet.pair()?
+    let w = new_wire(move near)
+    defer close_wire(move w)
+    defer std.sys.Net.close_quiet(move far)
+    std.sys.Net.send(far, HELLO)?
+    let _ = handshake(mut w, config, server, deadline_after(std.time.seconds(1)))?
+    received(far)?
+}
+
+test "creds do not get in the way of servers that need none" {
+    provide { SimNet } {
+        // HELLO has no challenge to sign.
+        let bare = Creds.from_seed(SEED)?
+        let line = login_line(Config { creds: .Some(bare.clone()) }, Server { user: "u", password: "p" })?
+        assert line.contains("\"user\":\"u\"") && !line.contains("nkey")
+        let refused = try {
+            let _ = login_line(Config { creds: .Some(bare) }, Server {})?
+            false
+        } catch {
+            Error.Unsupported(_) => true,
+            err => fail err,
+        }
+        assert refused
+        let file = "-----BEGIN NATS USER JWT-----\nabc.def.ghi\n------END NATS USER JWT------\n-----BEGIN USER NKEY SEED-----\n$SEED\n------END USER NKEY SEED------\n"
+        assert login_line(Config { creds: .Some(Creds.parse(file)?) }, Server {})?.contains("\"jwt\":\"abc.def.ghi\"")
+    }
+}
+
+// Waiting
+
+/// Uses up the room for callers with a time limit and for those without.
+priv fn fill(c: Conn) fails { Error } {
+    c.publish("a", Vec.filled<u8>(64, 'x'))?
+    let (p, _) = begin_request(c, "a", "", [], 1_000_000)?
+    c.abandon_request(move p)
+}
+
+test "a request keeps to its time limit when the queue is full" {
+    // Waiting for other tasks takes real time, so measure that.
+    provide { SimNet } { provide { std.sys.Clock.Live } {
+        with_sim(HELLO, Config { max_queued_bytes: 10 }) { c, mut _io, _near, _far => {
+            fill(c)?
+            let start = std.sys.Clock.now()
+            assert (try c.request("b", "", std.time.millis(1_000))) is .Err(.Timeout(_))
+            let took = (std.sys.Clock.now() - start) / 1_000_000
+            assert took >= 1_000 && took < 1_100
+            let sub = c.subscribe("c")?
+            assert (try c.drain_subscription(sub, std.time.millis(30))) is .Err(.Timeout(_))
+            assert sub.next() is .None
+            c.unsubscribe(move sub)
+            assert (try c.drain(std.time.millis(30))) is .Err(.Timeout(_))
+        } }?
+    } }
+}
+
+test "callers with and without a time limit don't take each other's room" {
+    provide { SimNet } { provide { std.sys.Clock.Live } {
+        for asks_first in [true, false] {
+            with_sim(HELLO, Config { max_queued_bytes: 40 }) { c, mut io, mut near, _far => {
+                let big = Vec.filled<u8>(60, 'x')
+                for asks in [asks_first, !asks_first] {
+                    let start = std.sys.Clock.now()
+                    if asks {
+                        let (p, _) = begin_request(c, "a", big, [], 1_000_000)?
+                        c.abandon_request(move p)
+                    } else {
+                        c.publish("a", big)?
+                    }
+                    // Neither waits, whatever the other has queued.
+                    assert (std.sys.Clock.now() - start) / 1_000_000 < 50
+                }
+                assert (try c.request("b", "", std.time.millis(10))) is .Err(.Timeout(_))
+                let _ = turn(mut io, mut near, c)?
+                assert c.state.with { mut st => st.asked + st.told } == 0
+                fill(c)?
+                // What outlives the connection still counts, but only for those without a limit.
+                go_offline(mut io, c, .Disconnected)
+                assert c.state.with { mut st => st.asked == 0 && st.told == st.tx.len() && st.told > 0 }
+            } }?
+        }
+    } }
+}
+
+/// A slow connection: only now and then the queue is sent, all of it at once.
+priv fn slow_link(c: Conn, end: u64) needs { std.sys.Clock } {
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(200))
+        c.state.with { mut st => {
+            st.tx.clear()
+            st.asked = 0
+            st.told = 0
+        } }
+        let _ = c.room.try_send(())
+    }
+}
+
+/// How many small requests got into the queue in time, and how many did not.
+priv fn squeezed_in(c: Conn, end: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let (good, late) = (0u64, 0u64)
+    while std.sys.Clock.now() < end {
+        match move (try begin_request(c, "b", "", [], 1_000_000_000)) {
+            .Ok((p, _)) => {
+                c.abandon_request(move p)
+                good += 1
+            }
+            .Err(_) => late += 1,
+        }
+    }
+    (good, late)
+}
+
+test "large messages on a slow connection leave room for requests" {
+    provide { std.tasks.PoolTasks } { provide { SimNet } { provide { std.sys.Clock.Live } {
+        with_sim("INFO {\"version\":\"test\",\"max_payload\":100000,\"headers\":true}\r\nPONG\r\n", Config { max_queued_bytes: 1_000 }) { c, mut _io, _near, _far => {
+            let end = std.sys.Clock.now() + 2_500_000_000
+            let data = Vec.filled<u8>(1_000, 'x')
+            let (_, got, sent) = all {
+                slow_link(c, end + 1_500_000_000),
+                squeezed_in(c, end),
+                {
+                    let n: u64 = 0
+                    while std.sys.Clock.now() < end {
+                        c.publish("a", data) ?? ()
+                        n += 1
+                    }
+                    n
+                },
+            }
+            assert got.0 >= 5 && got.1 == 0 && sent >= 5
+        } }?
+    } } }
+}
+
+test "a flush after a lost connection is not ended by an earlier one" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut _near, _far => {
+            let old = std.sync.Channel.new<()>(1)
+            let new = std.sync.Channel.new<()>(1)
+            let first = c.state.with { mut st => st.waiters.insert(Waiter { target: 1, sink: old.sink() }) }
+            go_offline(mut io, c, .Disconnected)
+            assert old.recv_timeout(0) is .Err(.Closed)
+            let second = c.state.with { mut st => st.waiters.insert(Waiter { target: 1, sink: new.sink() }) }
+            assert first.raw() != second.raw()
+            std.sync.Channel.release(move old)
+            std.sync.Channel.release(move new)
+        } }?
+    }
+}
+
+test "closing waits without spinning" {
+    provide { SimNet } {
+        with_sim(HELLO, Config { ping_interval: std.time.seconds(10), close_timeout: std.time.seconds(5) }) { c, mut io, mut near, _far => {
+            std.sys.Clock.sleep(std.time.seconds(8))
+            c.state.with { mut st => st.stopping = true }
+            let turns: u64 = 0
+            while turns < 1_000 && io_turn(mut io, mut near, c, .None)? { turns += 1 }
+            assert turns < 20
+        } }?
+    }
+}
+
+test "a block does not wait for a server that never answers" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        // With a full queue, this ignores new connections.
+        let dead = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move dead)
+        let port = std.sys.Net.local_port(dead)?
+        let one = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move two)
+        let quiet = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move quiet)
+        for queued in [false, true] {
+            let config = Config {
+                servers: [Server { port: 1 }, Server { port }], shuffle_servers: false, retry_first_connect: true,
+                connect_timeout: std.time.seconds(4), close_timeout: std.time.millis(100), reconnect_wait: std.time.millis(10),
+            }
+            let ended = connect(config) { c => {
+                let _ = quiet.recv_timeout(300_000_000)
+                if queued { c.publish("a", "x") ?? () }
+                std.sys.Clock.now()
+            } }?
+            assert std.sys.Clock.now() - ended < 1_500_000_000
+        }
+    }
+}
+
+test "every address of a host gets a share of the time" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let dead = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.2", 0)?, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move dead)
+        let port = std.sys.Net.local_port(dead)?
+        let good = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.3", port)?, std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move good)
+        let one = std.sys.Net.connect(std.sys.SocketAddr.parse_ip("127.0.0.2", port)?, .None)?
+        defer std.sys.Net.close_quiet(move one)
+        let two = std.sys.Net.connect(std.sys.SocketAddr.parse_ip("127.0.0.2", port)?, .None)?
+        defer std.sys.Net.close_quiet(move two)
+        std.sys.DnsTable.set("two.test", ["127.0.0.2", "127.0.0.3"])
+        std.sys.Net.close_quiet(dial("two.test", port, deadline_after(std.time.seconds(1)))?)
+    }
+}
+
+test "discovered servers are mixed, except for the one in use" {
+    provide { std.sys.Random.Live } {
+        let orders: Set<str> = Set.new()
+        for _ in 0..20 {
+            let p = new_pool(Config { servers: [Server { host: "h" }] })?
+            pool_discover(mut p, ["a:1", "b:1", "c:1", "d:1"])
+            pool_shuffle(mut p)?
+            let names = [c.server.host.clone() for c in p.list]
+            assert names[4] == "h"
+            let _ = orders.insert(std.text.join(names, ""))
+            names.sort()
+            assert names == ["a", "b", "c", "d", "h"]
+        }
+        assert orders.len() > 1
+    }
+}
+
+/// The order of servers after a connection that told us about some.
+priv fn learned(config: Config) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let (near, far) = std.sim.SimNet.pair()?
+    std.sys.Net.close_quiet(move far)
+    let link = Link { wire: new_wire(move near), server: "h:1", info: ServerInfo { connect_urls: ["a:1", "b:1", "c:1", "d:1"] }, rx: std.bytes.Bytes.new(), rx_pos: 0 }
+    defer drop_link(.Some(move link))
+    let c = new_conn(config, "_INBOX.t.", [7; 32])
+    defer release_conn(move c)
+    c.state.with { mut st => go_online(mut st, link) }
+    let io = open_io(c)?
+    defer { std.sys.Poll.close(mut io.poll) ?? () }
+    let pool = new_pool(config)?
+    assert (try run_link(mut io, mut link, c, config, mut pool)) is .Err(_)
+    std.text.join([s.server.host.clone() for s in pool.list], "")
+}
+
+test "servers learned from a connection are mixed if wanted" {
+    provide { SimNet } {
+        // Chance is always the same here.
+        let mixed = learned(Config { servers: [Server { host: "h" }] })?
+        assert mixed.len() == 5 && mixed.ends_with("h") && mixed != "abcdh"
+        assert learned(Config { servers: [Server { host: "h" }], shuffle_servers: false })? == "abcdh"
+    }
+}
+
+test "a WebSocket hands on what it has of a huge frame" {
+    let w = new_web(ZEROS, false)
+    let into = std.bytes.Bytes.new()
+    w.raw_in.push_bytes([0x82, 127])
+    // More than any limit: the server had that much waiting for us.
+    w.raw_in.push_u64_be(MAX_MESSAGE * 1_000)
+    for _ in 0..3 {
+        w.raw_in.push_bytes("some")
+        open_frames(mut w, mut into)?
+    }
+    assert into.to_str()? == "somesomesome" && w.raw_in.is_empty() && w.rest == MAX_MESSAGE * 1_000 - 12
+}
+
+test "a compressed WebSocket message can be larger than any NATS message" {
+    let w = new_web(ZEROS, true)
+    let into = std.bytes.Bytes.new()
+    let small = std.compress.deflate.deflate_level(Vec.filled<u8>(MAX_MESSAGE + 10_000_000, 'x'), 1)
+    small.push(0)
+    w.raw_in.push_bytes([0xc2, 127])
+    w.raw_in.push_u64_be(small.len())
+    w.raw_in.push_bytes(small)
+    open_frames(mut w, mut into)?
+    assert into.len() == MAX_MESSAGE + 10_000_000
+}
+
+test "a small compressed WebSocket message can't take any amount of memory" {
+    for (limit, fits) in [(1_000_000u64, true), (999_999, false)] {
+        let w = new_web(ZEROS, true, limit)
+        let into = std.bytes.Bytes.new()
+        let small = std.compress.deflate.deflate_level(Vec.filled<u8>(1_000_000, 'x'), 1)
+        small.push(0)
+        w.raw_in.push_bytes([0xc2, 127])
+        w.raw_in.push_u64_be(small.len())
+        w.raw_in.push_bytes(small)
+        assert (try open_frames(mut w, mut into)).is_ok() == fits && (fits || into.len() == 0)
+    }
+    assert MAX_COMPRESSED == 2 * MAX_MESSAGE
+}
+
+test "a compressed WebSocket message is kept only once" {
+    let w = new_web(ZEROS, true)
+    let into = std.bytes.Bytes.new()
+    let small = std.compress.deflate.deflate_level("a message to be compressed", 1)
+    small.push(0)
+    let (one, two) = (small.len() / 2, small.len() - small.len() / 2)
+    // In two frames with a PING between them, which arrive byte by byte.
+    let all: Vec<u8> = [0x42, one.to_u8()]
+    for b in small[0..one] { all.push(b) }
+    for b in [0x89u8, 1, 'p', 0x80, two.to_u8()] { all.push(b) }
+    for b in small[one..] { all.push(b) }
+    for b in all {
+        assert into.is_empty()
+        w.raw_in.push_byte(b)
+        open_frames(mut w, mut into)?
+        // Only the head of a frame may wait here.
+        assert w.raw_in.len() <= 2
+    }
+    assert into.to_str()? == "a message to be compressed" && w.parts.cap() == 0
 }

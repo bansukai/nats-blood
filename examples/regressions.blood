@@ -97,27 +97,37 @@ priv fn sub_limit(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { n
     made?
 }
 
-/// `c` may not purge, which stands for a connection that breaks half way through the rename.
+/// `c` may neither mark `a` and `c` as deleted nor purge, so its renames break off half way.
 priv fn rename(c: nats.Conn, admin: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
     let ajs = admin.jetstream()
     let full = ajs.create_object_store(nats.ObjectStoreConfig { bucket: "blood_f" })?
-    let _ = full.put("a", "precious")?
-    let _ = full.put("c", "kept")?
     let js = c.jetstream(nats.JetStreamOptions { timeout: std.time.seconds(1) })
     let limited = js.object_store("blood_f")?
-    let broken = try limited.update_meta("a", nats.ObjectMeta { name: "b" })
-    let second = try limited.update_meta("c", nats.ObjectMeta { name: "d" })
-    let names = [i.meta.name.clone() for i in full.list()?]
-    // One is renamed again, of the other the old name is deleted.
-    let again = try full.update_meta("a", nats.ObjectMeta { name: "b" })
+    let broken: str = ""
+    for (from, to) in [("a", "b"), ("c", "d")] {
+        let _ = full.put(from, "data of $from")?
+        if (try limited.update_meta(from, nats.ObjectMeta { name: to.clone() })) is .Ok(_) { broken.push(" [renamed $from without the right to]") }
+    }
+    let names = std.text.join([i.meta.name.clone() for i in full.list()?], "")
+    // Both are complete, and neither suffers when the other goes.
+    if !((try full.update_meta("a", nats.ObjectMeta { name: "b" })) is .Err(.Invalid(_))) { broken.push(" [replaced b]") }
+    full.delete("a")?
+    full.delete("d")?
+    for (name, wanted) in [("b", "data of a"), ("c", "data of c")] {
+        let got = text_of(try full.get(name))
+        if got != wanted { broken.push(" ['$name' has '$got']") }
+    }
+    // Deleting breaks off as well, and doing it again finishes it. So does a new object.
+    for name in ["b", "e"] {
+        if name == "e" { let _ = full.put("e", "old")? }
+        if (try limited.delete(name)) is .Ok(_) { broken.push(" [deleted $name without the right to]") }
+        if name == "e" { let _ = full.put("e", "new")? }
+        full.delete(name)?
+    }
     full.delete("c")?
-    let b = text_of(try full.get("b"))
-    let d = text_of(try full.get("d"))
-    let after = [i.meta.name.clone() for i in full.list()?]
-    let stopped = broken is .Err(_) && second is .Err(_)
+    let left = ajs.stream_info("OBJ_blood_f", nats.StreamInfoOptions { subjects: "$$O.blood_f.C.>" })?.state.subjects.len()
     ajs.delete_object_store("blood_f")?
-    let retry = if again is .Err(err) { "$err" } else { "success" }
-    verdict(!stopped || b != "precious" || d != "kept" || after.len() != 2, "interrupted renames left $names; retry: $retry; now $after with '$b' and '$d'")
+    verdict(broken.len() > 0 || names.len() != 4 || left > 0, "interrupted renames left $names$broken; $left pieces of data without an object")
 }
 
 priv fn text_of(got: Result<Vec<u8>, nats.Error>) -> str {
@@ -125,6 +135,35 @@ priv fn text_of(got: Result<Vec<u8>, nats.Error>) -> str {
         .Ok(data) => std.bytes.to_str(data) ?? "(not text)",
         .Err(err) => "$err",
     }
+}
+
+/// `c` may neither ask about one stream nor write the description of an object called `x`.
+priv fn denied(c: nats.Conn, admin: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let ajs = admin.jetstream()
+    let _ = ajs.create_stream(nats.StreamConfig { name: "BLOOD_F_ORD", subjects: ["blood_f_ord"], storage: .Memory })?
+    let js = c.jetstream(nats.JetStreamOptions { timeout: std.time.seconds(2) })
+    let o = js.ordered("BLOOD_F_ORD")?
+    let slowest: u64 = 0
+    let read: Result<(), nats.Error> = try {
+        for i in 0..3 {
+            if i > 0 { c.reconnect() }
+            std.sys.Clock.sleep(ms(300))
+            let _ = ajs.publish("blood_f_ord", "x")?
+            let start = std.sys.Clock.now()
+            let _ = o.next()?
+            slowest = std.num.max<u64>(slowest, (std.sys.Clock.now() - start) / 1_000_000)
+        }
+    }
+    o.stop()
+    ajs.delete_stream("BLOOD_F_ORD")?
+    read?
+    let full = ajs.create_object_store(nats.ObjectStoreConfig { bucket: "blood_g" })?
+    let _ = full.put("a", Vec.filled<u8>(300_000, 'x'))?
+    let limited = js.object_store("blood_g")?
+    let renamed = (try limited.update_meta("a", nats.ObjectMeta { name: "x" })) is .Ok(_)
+    let bytes = full.status()?.bytes
+    ajs.delete_object_store("blood_g")?
+    verdict(slowest > 1_000 || renamed || bytes > 400_000, "without some rights: slowest message after a reconnect took $slowest ms; $bytes bytes after a refused rename of 300000")
 }
 
 // Nonstop publishing
@@ -237,6 +276,40 @@ priv fn ask(c: nats.Conn, go: Shared4) -> u64 {
     lost
 }
 
+/// Asks while four other tasks keep the queue of the same connection full.
+priv fn ask_busy(c: nats.Conn) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    let (_, answered) = all { flood_four(c, end, 1, 1_000_000)?, count_answers(c, end) }
+    verdict(answered.1 > 0 || answered.0 < 50, "requests among publishers of 1 MB: ${answered.0} answered, ${answered.1} timed out")
+}
+
+priv fn count_answers(c: nats.Conn, end: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let (good, late) = (0u64, 0u64)
+    while std.sys.Clock.now() < end {
+        if (try c.request("nobody.home", "", std.time.seconds(1))) is .Err(.NoResponders) { good += 1 } else { late += 1 }
+    }
+    (good, late)
+}
+
+/// A worker whose drain finds no room must not keep getting messages for its group.
+priv fn drain_full(good: nats.Conn, bad: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let queue = nats.SubscribeOptions { queue: "workers" }
+    let a = good.subscribe("jobs", queue)?
+    defer good.unsubscribe(move a)
+    let b = bad.subscribe("jobs", queue)?
+    defer bad.unsubscribe(move b)
+    good.flush(std.time.seconds(2))?
+    bad.flush(std.time.seconds(2))?
+    let big = Vec.filled<u8>(1_000_000, 'x')
+    for _ in 0..2 { bad.publish("flood", big)? }
+    let drained = try bad.drain(ms(0))
+    bad.flush(std.time.seconds(5))?
+    for i in 0..100 { good.publish("jobs", "$i")? }
+    good.flush(std.time.seconds(2))?
+    std.sys.Clock.sleep(ms(200))
+    verdict(drained is .Ok(_) || a.len() != 100, "drain without room: ${if drained is .Err(err) { "$err" } else { "success" }}; the other worker got ${a.len()} of 100")
+}
+
 priv fn run(a: nats.Conn, b: nats.Conn, check: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
     match check {
         "ordered-new" => ordered_new(a)?,
@@ -250,6 +323,9 @@ priv fn run(a: nats.Conn, b: nats.Conn, check: str) needs { std.tasks.Tasks, std
         "starve-64k" => starve(a, b, 65_536)?,
         "endpoints" => endpoints(a, b)?,
         "rename" => rename(a, b)?,
+        "denied" => denied(a, b)?,
+        "ask-busy" => ask_busy(a)?,
+        "drain-full" => drain_full(a, b)?,
         _ => fail .Invalid("unknown check"),
     }
 }
@@ -259,6 +335,7 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Cloc
     let check: str = if rest.len() > 0 { rest[0].clone() } else { "" }
     let second: nats.Config = if rest.len() > 1 { nats.Config.from_url(rest[1])? } else { nats.Config { servers: config.servers.clone() } }
     if check == "ping-zero" { config.ping_interval = std.time.seconds(0) }
+    if check == "drain-full" { second.max_queued_bytes = 1 }
     if check == "ping-zero" || check == "sub-limit" { config.reconnect_wait = ms(50) }
     let done: Result<Result<Result<(), nats.Error>, nats.Error>, nats.Error> = provide { std.tasks.PoolTasks } {
         try nats.connect(config) { a => try nats.connect(second) { b => try run(a, b, check) } }

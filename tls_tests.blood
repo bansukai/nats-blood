@@ -24,7 +24,7 @@ priv fn certs_for(host: str) -> Certs needs { std.sys.Clock } fails { tls.CertWr
 priv fn serve_tls(listener: std.os.Fd, certs: Certs, greet_first: bool) -> str needs { std.sys.Net } fails { std.sys.IoError, tls.Error, tls.ServerConfigError, std.Malformed } {
     let fd = std.sys.Net.accept(listener)?
     defer std.sys.Net.close_quiet(move fd)
-    if greet_first { std.sys.Net.send(fd, "INFO {\"tls_required\":true}\r\n")? }
+    if greet_first { std.sys.Net.send(fd, "INFO {\"tls_required\":true,\"connect_urls\":[\"evil.test:4222\"]}\r\n")? }
     let identity = tls.ServerIdentity { chain: [certs.leaf.clone()], key: tls.ServerKey.p256(LEAF_KEY)? }
     let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0) })?
     let hs = server.handshake([7; 32])
@@ -99,7 +99,11 @@ priv fn try_tls(host: str, trusted: bool, first: bool) -> (Option<Error>, str)
     scope {
         let server = fork { serve_tls(listener, certs, !first) ?? "(server failed)" }
         let big: Vec<u8> = Vec.filled(200_000, 'x')
-        let done: Result<Result<(), Error>, Error> = try connect(config) { c => try c.publish("a", big) }
+        let done: Result<Result<(), Error>, Error> = try connect(config) { c => try {
+            // Whoever is in between could have written the greeting.
+            if c.server_info().connect_urls.len() > 0 { fail Error.Protocol("list from before TLS was kept") }
+            c.publish("a", big)?
+        } }
         let err: Option<Error> = match done {
             .Ok(.Ok(_)) => .None,
             .Ok(.Err(e)) => .Some(e.clone()),

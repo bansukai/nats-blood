@@ -20,6 +20,8 @@ priv enum Note {
     PullLost,
     /// Another reader has the pin.
     PinLost,
+    /// The consumer has no pins: somebody forged the one we sent.
+    PinRefused,
     /// Nobody answered: the consumer is gone or has no leader.
     NoConsumer,
     Failed(Error),
@@ -47,8 +49,40 @@ priv fn read_note(m: Msg) -> Note {
             }
         }
         423 => .PinLost,
+        400 if mentions(text, "not a pinned client") => .PinRefused,
         503 => .NoConsumer,
         code => .Failed(.Api { code, err_code: 0, description: m.description.clone() }),
+    }
+}
+
+/// The pin that the server gave us with a message.
+priv fn pin_of(m: Msg, who: PriorityOptions) -> Option<str> {
+    if who.group.len() > 0 && m.pin.len() > 0 { .Some(m.pin.clone()) } else { .None }
+}
+
+/// The pin that all tasks use for a place in a priority group, with the position of the message
+/// that brought it. Tasks may see their messages in another order than the server sent them.
+priv struct Pin {
+    id: str,
+    seq: u64,
+}
+
+priv fn known_pin(js: JetStream, place: str) -> str {
+    js.conn.state.with { mut st => if st.pins.get_view(place) is .Some(p) { p.id.clone() } else { "" } }
+}
+
+priv fn learn_pin(js: JetStream, place: str, id: str, seq: u64) {
+    js.conn.state.with { mut st =>
+        let newer = if st.pins.get_view(place) is .Some(p) { seq > p.seq } else { true }
+        if newer { st.pins.insert(place.clone(), Pin { id: id.clone(), seq }) }
+    }
+}
+
+/// Forgets a pin that did not work, but not a newer one.
+priv fn forget_pin(js: JetStream, place: str, id: str) {
+    js.conn.state.with { mut st =>
+        let same = if st.pins.get_view(place) is .Some(p) { p.id == id } else { false }
+        if same { let _ = st.pins.remove(place) }
     }
 }
 
@@ -126,20 +160,36 @@ pub fn JetStream.fetch(js: JetStream, stream: str, consumer: str, batch: u64, op
     let out: Vec<Msg> = []
     if batch == 0 { return out }
     let wait = nanos(options.wait)
-    // Long waits come with proof that the consumer is still there.
-    let heartbeat = std.time.Duration { ns: if wait >= 10_000_000_000 { 5_000_000_000 } else { 0 } }
+    let heartbeat = fetch_heartbeat(wait)
+    let place = "${js.prefix} $stream $consumer ${options.priority.group}"
+    let pin = known_pin(js, place)
     let inbox = js.conn.new_inbox()
     let sub = js.conn.subscribe(inbox, SubscribeOptions { max_pending_msgs: batch + 16, max_pending_bytes: std.u64.MAX / 2 })?
     defer js.conn.unsubscribe(move sub)
-    send_pull(js, stream, consumer, inbox, Pull { batch, max_bytes: options.max_bytes, expires: options.wait, heartbeat, no_wait: wait == 0 }, options.priority)?
+    send_pull(js, stream, consumer, inbox, Pull { batch, max_bytes: options.max_bytes, expires: options.wait, heartbeat, no_wait: wait == 0, pin: pin.clone() }, options.priority)?
     // The server says when time is up; the extra second is for that to arrive.
-    let deadline = std.u64.saturating_add(deadline_after(options.wait), if wait == 0 { nanos(js.timeout) } else { 1_000_000_000 })
+    let asked_until = deadline_after(options.wait)
+    let deadline = std.u64.saturating_add(asked_until, if wait == 0 { nanos(js.timeout) } else { 1_000_000_000 })
     while out.len() < batch {
         let now = std.sys.Clock.now()
         let until = if heartbeat.ns > 0 { std.num.min<u64>(deadline, now + 2 * nanos(heartbeat)) } else { deadline }
         match move (try fetch_step(js, sub, stream, consumer, until)) {
-            .Ok(.Msg(msg)) => out.push(move msg),
+            .Ok(.Msg(msg)) => {
+                // Without the pin, our next request would count as somebody else's.
+                if pin_of(msg, options.priority) is .Some(id) && (try msg.info()) is .Ok(at) { learn_pin(js, place, id, at.consumer_seq) }
+                out.push(move msg)
+            }
             .Ok(.Nothing) => (),
+            .Ok(.Unpinned) => {
+                forget_pin(js, place, pin)
+                // Ours has expired, or was never real. Ask again, with the pin that another task
+                // may have got since, or without one.
+                let left = std.u64.saturating_sub(asked_until, std.sys.Clock.now())
+                if out.len() > 0 || pin.len() == 0 || (left == 0 && wait > 0) { break }
+                pin = known_pin(js, place)
+                heartbeat = fetch_heartbeat(left)
+                send_pull(js, stream, consumer, inbox, Pull { batch, max_bytes: options.max_bytes, expires: std.time.Duration { ns: left.to_i64() }, heartbeat, no_wait: wait == 0, pin: pin.clone() }, options.priority)?
+            }
             .Ok(.End) => break,
             .Err(err) => {
                 // Messages in hand matter more: whatever is wrong will still be wrong next time.
@@ -155,14 +205,18 @@ pub fn JetStream.fetch(js: JetStream, stream: str, consumer: str, batch: u64, op
     out
 }
 
-priv enum FetchStep { Msg(Msg), Nothing, End }
+/// Long waits come with proof that the consumer is still there.
+priv fn fetch_heartbeat(wait: u64) -> std.time.Duration { std.time.Duration { ns: if wait >= 10_000_000_000 { 5_000_000_000 } else { 0 } } }
+
+priv enum FetchStep { Msg(Msg), Nothing, Unpinned, End }
 
 priv fn fetch_step(js: JetStream, sub: Subscription, stream: str, consumer: str, until: u64) -> FetchStep needs { std.sys.Clock } fails { Error } {
     let .Some(msg) = wait_msg(js, sub, until)? else { fail .Timeout("no message in time") }
     match read_note(msg) {
         .Data => .Msg(msg),
         .Alive => .Nothing,
-        .PullDone { .. } | .PullLost | .PinLost => .End,
+        .PullDone { .. } | .PullLost => .End,
+        .PinLost | .PinRefused => .Unpinned,
         .NoFit { .. } => fail too_big(),
         .NoConsumer => fail missing_consumer(js, stream, consumer),
         .Failed(err) => fail err,
@@ -184,7 +238,8 @@ priv fn wait_msg(js: JetStream, sub: Subscription, until: u64) -> Option<Msg> ne
 priv fn missing_consumer(js: JetStream, stream: str, consumer: str) -> Error {
     match move (try js.consumer_info(stream, consumer)) {
         .Ok(_) => .NoResponders,
-        .Err(err) => err,
+        // "No message in time" would mean something else to those who wait for one.
+        .Err(err) => if err is .Timeout(_) { .NoResponders } else { err },
     }
 }
 
@@ -220,6 +275,11 @@ priv struct Reader {
     wanted_bytes: u64,
     received: u64,
     pin: str,
+    /// Set when the consumer turned out to have no pins.
+    pinless: bool,
+    /// The part of `wanted` that was asked for with a pin. Without pins, all of that is void.
+    risked: u64,
+    risked_bytes: u64,
     /// When silence starts to mean trouble.
     quiet_until: u64,
     /// Connections made when the last pull request was sent.
@@ -251,6 +311,9 @@ priv fn new_reader(js: JetStream, stream: str, consumer: str, options: ConsumeOp
         wanted_bytes: 0,
         received: 0,
         pin: "",
+        pinless: false,
+        risked: 0,
+        risked_bytes: 0,
         quiet_until: 0,
         link: js.conn.stats().reconnects,
         strict,
@@ -296,16 +359,20 @@ priv fn pull_more(js: JetStream, mut r: Reader) needs { std.sys.Clock } fails { 
     if r.wanted == 0 { r.quiet_until = deadline_after(std.time.Duration { ns: beat.ns * 2 }) }
     r.wanted += batch
     r.wanted_bytes += bytes
+    if r.pin.len() > 0 {
+        r.risked = std.u64.saturating_add(r.risked, batch)
+        r.risked_bytes = std.u64.saturating_add(r.risked_bytes, bytes)
+    }
 }
 
 /// Bytes the server counts for a message.
-priv fn wire_size(msg: Msg) -> u64 {
-    let size = msg.subject.len() + msg.reply.len() + msg.payload.len()
-    if msg.headers.len() > 0 {
-        size += 12
-        for h in msg.headers { size += h.name.len() + h.value.len() + 4 }
-    }
-    size
+priv fn wire_size(msg: Msg) -> u64 { msg.subject.len() + msg.reply.len() + msg.size }
+
+/// Notes that this much of what we asked for has come or won't come any more.
+priv fn use_up(mut r: Reader, msgs: u64, bytes: u64) {
+    r.wanted = std.u64.saturating_sub(r.wanted, msgs)
+    // With no message on the way there are no bytes either, however they were counted.
+    r.wanted_bytes = if r.wanted == 0 { 0 } else { std.u64.saturating_sub(r.wanted_bytes, bytes) }
 }
 
 priv fn read_next(js: JetStream, mut r: Reader, deadline: u64) -> Option<Msg> needs { std.sys.Clock } fails { Error } {
@@ -321,30 +388,26 @@ priv fn read_next(js: JetStream, mut r: Reader, deadline: u64) -> Option<Msg> ne
         if js.conn.status() == .Connected { pull_more(js, mut r)? }
         let until = std.num.min<u64>(deadline, std.sys.Clock.now() + RECONNECT_CHECK_NS)
         let .Some(msg) = wait_msg(js, r.sub, until)? else {
-            if expired(deadline) { fail .Timeout("no message in time") }
+            // First, or somebody who only ever waits for a moment would not notice the silence.
             if r.wanted > 0 && expired(r.quiet_until) && js.conn.status() == .Connected {
                 if r.strict { fail .NoHeartbeat }
                 forget_pulls(mut r)
             }
+            if expired(deadline) { fail .Timeout("no message in time") }
             continue
         }
         r.quiet_until = deadline_after(std.time.Duration { ns: heartbeat_of(r).ns * 2 })
         match read_note(msg) {
             .Data => {
-                r.wanted = std.u64.saturating_sub(r.wanted, 1)
-                r.wanted_bytes = std.u64.saturating_sub(r.wanted_bytes, wire_size(msg))
+                use_up(mut r, 1, wire_size(msg))
                 r.received += 1
-                if msg.header("Nats-Pin-Id") is .Some(id) { r.pin = id }
+                if !r.pinless && pin_of(msg, r.options.priority) is .Some(id) { r.pin = id }
                 return .Some(msg)
             }
             .Alive => (),
-            .PullDone { msgs, bytes } => {
-                r.wanted = std.u64.saturating_sub(r.wanted, msgs)
-                r.wanted_bytes = std.u64.saturating_sub(r.wanted_bytes, bytes)
-            }
+            .PullDone { msgs, bytes } => use_up(mut r, msgs, bytes),
             .NoFit { msgs, bytes } => {
-                r.wanted = std.u64.saturating_sub(r.wanted, msgs)
-                r.wanted_bytes = std.u64.saturating_sub(r.wanted_bytes, bytes)
+                use_up(mut r, msgs, bytes)
                 // It may still fit a request for the full size, but if not, asking again is no use.
                 if bytes >= r.options.max_bytes { fail too_big() }
             }
@@ -353,8 +416,15 @@ priv fn read_next(js: JetStream, mut r: Reader, deadline: u64) -> Option<Msg> ne
                 r.pin = ""
                 forget_pulls(mut r)
             }
+            // Requests from before the first forged pin are still good.
+            .PinRefused => if !r.pinless {
+                r.pinless = true
+                r.pin = ""
+                let (msgs, bytes) = (r.risked, r.risked_bytes)
+                use_up(mut r, msgs, bytes)
+            },
             .NoConsumer => {
-                let why = missing_consumer(js, r.stream, r.consumer)
+                let why = missing_consumer(hurried(js, deadline), r.stream, r.consumer)
                 if r.strict || why.is_not_found() { fail why }
                 // It exists but has no leader yet.
                 std.sys.Clock.sleep(std.time.millis(250))
@@ -368,6 +438,8 @@ priv fn read_next(js: JetStream, mut r: Reader, deadline: u64) -> Option<Msg> ne
 priv fn forget_pulls(mut r: Reader) {
     r.wanted = 0
     r.wanted_bytes = 0
+    r.risked = 0
+    r.risked_bytes = 0
 }
 
 // In order
@@ -386,7 +458,9 @@ pub struct OrderedOptions {
     pub max_resets: u64 = 0,
 }
 
-/// Every message of a stream in order, without gaps or acks. Finish with [[Ordered.stop]].
+/// Every message of a stream in order, without gaps or acks. If the stream is deleted and made
+/// again, or restored from a backup, this goes on with what was stored since. Finish with
+/// [[Ordered.stop]].
 pub struct Ordered {
     priv js: view JetStream,
     priv stream: str,
@@ -398,15 +472,26 @@ pub struct Ordered {
     priv consumer_seq: u64,
     /// Where to start over if nothing was read yet, for policies that depend on the moment.
     priv origin: Option<u64>,
+    /// When the last message seen was stored, and where to go on in a stream that was made again.
+    priv seen_at: Option<std.time.Timestamp>,
+    priv since: Option<std.time.Timestamp>,
     /// Matching messages that were still to come when the first consumer was made.
     priv initial: u64,
+    /// Failed attempts to start over, and when to make the next one.
+    priv failures: u64,
+    priv retry_at: u64,
+    /// Nanoseconds that requests for starting over get at least. Grows if the server is slow.
+    priv patience: u64,
+    /// When the server made the current consumer, and the stream if we have asked.
+    priv consumer_made: Option<std.time.Timestamp>,
+    priv stream_made: Option<std.time.Timestamp>,
 }
 
 /// Reads a stream in order, for one reader. If anything is lost on the way it continues from the
 /// last message with a new consumer.
 pub fn JetStream.ordered(js: JetStream, stream: str, options: OrderedOptions = OrderedOptions {}) -> Ordered from { js } fails { Error } {
     let o = idle_ordered(js, stream, options)
-    match move (try restart(mut o)) {
+    match move (try restart(mut o, js.timeout)) {
         .Ok(pending) => {
             o.initial = pending
             o
@@ -429,7 +514,14 @@ priv fn idle_ordered(js: JetStream, stream: str, options: OrderedOptions) -> Ord
         stream_seq: 0,
         consumer_seq: 0,
         origin: .None,
+        seen_at: .None,
+        since: .None,
         initial: 0,
+        failures: 0,
+        retry_at: 0,
+        patience: 1_000_000_000,
+        consumer_made: .None,
+        stream_made: .None,
     }
 }
 
@@ -455,10 +547,13 @@ priv fn forget_consumer(js: JetStream, stream: str, consumer: str) {
 }
 
 /// Makes a consumer that continues after the last message. Returns how many are to come.
-priv fn restart(mut o: Ordered) -> u64 fails { Error } {
+priv fn restart(mut o: Ordered, timeout: std.time.Duration) -> u64 fails { Error } {
     drop_old(o.js, std.mem.replace(mut o.reader, .None))
     forget_consumer(o.js, o.stream, std.mem.replace(mut o.consumer, ""))
+    // Named here, so that it can be deleted even if the answer gets lost.
+    o.consumer = unique_name(o.js)
     let config = ConsumerConfig {
+        name: o.consumer.clone(),
         filter_subjects: o.options.filter_subjects.clone(),
         ack: .None,
         max_deliver: 1,
@@ -471,20 +566,71 @@ priv fn restart(mut o: Ordered) -> u64 fails { Error } {
         start_seq: o.options.start_seq,
         start_time: o.options.start_time,
     }
-    let from: Option<u64> = if o.stream_seq > 0 { .Some(o.stream_seq + 1) } else { o.origin }
+    let from: Option<u64> = if o.stream_seq > 0 { .Some(std.u64.saturating_add(o.stream_seq, 1)) } else { o.origin }
     if from is .Some(seq) {
         config.deliver = .ByStartSequence
         config.start_seq = seq
         config.start_time = .None
+    } else if o.since is .Some(time) {
+        config.deliver = .ByStartTime
+        config.start_seq = 0
+        config.start_time = .Some(time)
     }
-    let info = o.js.create_consumer(o.stream, config)?
+    let js = JetStream { conn: o.js.conn, prefix: o.js.prefix.clone(), timeout }
+    let info = js.create_consumer(o.stream, config)?
+    // Without the right to ask, there is no way to know whether the stream is still the same.
+    let stream: Option<StreamInfo> = if o.consumer_made is .Some(_) { (try current_stream(js, o.stream)).ok() } else { .None }
+    if stream is .Some(s) && is_new_stream(mut o, s) {
+        // Positions may mean other messages now, but time goes on.
+        let policy = o.options.deliver
+        o.since = if o.seen_at is .Some(t) {
+            .Some(std.time.Timestamp { ns: std.i64.saturating_add(t.ns, 1) })
+        } else if policy == .New || policy == .Last {
+            o.consumer_made
+        } else {
+            .None
+        }
+        o.origin = if o.since is .None && policy == .ByStartSequence { .Some(1) } else { .None }
+        o.stream_seq = 0
+        o.consumer_made = .None
+        return restart(mut o, timeout)?
+    }
+    o.consumer_made = info.created
     // "New" and "last" would mean something else later on.
-    if from is .None && (config.deliver == .New || config.deliver == .Last) { o.origin = .Some(info.delivered.stream_seq + 1) }
-    o.consumer = info.name.clone()
+    if from is .None && o.since is .None && (config.deliver == .New || config.deliver == .Last) { o.origin = .Some(std.u64.saturating_add(info.delivered.stream_seq, 1)) }
     o.consumer_seq = 0
     let reading = ConsumeOptions { max_messages: o.options.max_messages, expires: o.options.expires }
     drop_old(o.js, std.mem.replace(mut o.reader, .Some(new_reader(o.js, o.stream, info.name, reading, true)?)))
     info.pending
+}
+
+/// Like [[JetStream.stream_info]], but fails at once without the right to ask.
+priv fn current_stream(js: JetStream, name: str) -> StreamInfo fails { Error } {
+    let subject = "${js.prefix}.STREAM.INFO.$name"
+    forget_denied(js.conn, subject)
+    let (pending, left) = begin_request(js.conn, subject, "", [], nanos(js.timeout))?
+    if was_denied(js.conn, subject, left) {
+        js.conn.abandon_request(move pending)
+        fail .NoResponders
+    }
+    let root = parse_json(finish_within(js.conn, move pending, left)?.payload)?
+    check_api_error(root.root())?
+    read_stream_info(root.root())?
+}
+
+/// Whether the stream was made again or emptied since the last consumer was made.
+priv fn is_new_stream(mut o: Ordered, info: StreamInfo) -> bool {
+    let .Some(made) = info.created else { return false }
+    // A stream in memory can lose everything and still be as old as before.
+    let seen = if o.stream_seq > 0 { o.stream_seq } else { std.u64.saturating_sub(o.origin ?? 0, 1) }
+    if info.state.last_seq < seen {
+        o.stream_made = .Some(made)
+        return true
+    }
+    let known = std.mem.replace(mut o.stream_made, .Some(made))
+    if known is .Some(before) { return made.ns != before.ns }
+    // Clocks in a cluster differ a little, but going on by time also works if this is wrong.
+    if o.consumer_made is .Some(c) { made.ns > c.ns } else { false }
 }
 
 /// Messages that matched when reading began. Useful to know when existing ones have been read.
@@ -493,53 +639,119 @@ pub fn Ordered.initial_pending(o: Ordered) -> u64 { o.initial }
 /// Waits for the next message.
 pub fn Ordered.next(mut o: Ordered) -> Msg needs { std.sys.Clock } fails { Error } { ordered_until(mut o, std.u64.MAX)? }
 
-/// Like [[Ordered.next]], but fails with `Timeout` if there is no message in time.
+/// Like [[Ordered.next]], but fails with `Timeout` if there is no message in time. Starting over on
+/// a slow connection can take longer, up to the timeout of the [[JetStream]].
 pub fn Ordered.next_timeout(mut o: Ordered, timeout: std.time.Duration) -> Msg needs { std.sys.Clock } fails { Error } {
     ordered_until(mut o, deadline_after(timeout))?
 }
 
-priv fn ordered_until(mut o: Ordered, deadline: u64) -> Msg needs { std.sys.Clock } fails { Error } {
+priv fn ordered_until(mut o: Ordered, deadline: u64) -> Msg needs { std.sys.Clock } fails { Error } { ordered_slice(mut o, deadline, deadline)? }
+
+/// Reads until `until`, but takes until `deadline` for starting over.
+priv fn ordered_slice(mut o: Ordered, until: u64, deadline: u64) -> Msg needs { std.sys.Clock } fails { Error } {
     loop {
-        match move (try ordered_step(mut o, deadline)) {
+        match move (try ordered_step(mut o, until)) {
             .Ok(.Some(msg)) => return msg,
             // A gap.
             .Ok(.None) => (),
             .Err(err) => {
                 let over = o.js.conn.status() == .Closed
                 // Requests of our own can time out as well, which is a reason to start over.
-                if over || (err is .Timeout(_) && expired(deadline)) { fail err }
+                if over || (err is .Timeout(_) && expired(until)) { fail err }
             }
         }
         recover(mut o, deadline)?
     }
 }
 
+/// How long to wait before asking whether anything is left to read.
+priv const IDLE_CHECK_NS: u64 = 500_000_000
+
+/// Like [[ordered_until]] while reading what was there at the start, or `.None` once nothing is left
+/// of it. Counting is not enough, as messages may expire or be deleted before they are read.
+priv fn next_initial(mut o: Ordered, deadline: u64) -> Option<Msg> needs { std.sys.Clock } fails { Error } {
+    loop {
+        let until = std.num.min<u64>(deadline, std.sys.Clock.now() + IDLE_CHECK_NS)
+        match move (try ordered_slice(mut o, until, deadline)) {
+            .Ok(msg) => return .Some(msg),
+            .Err(err) => {
+                if !(err is .Timeout(_)) || o.js.conn.status() == .Closed { fail err }
+                if nothing_left(mut o, deadline) { return .None }
+                if expired(deadline) { fail err }
+            }
+        }
+    }
+}
+
+/// Whether the server has nothing more to send now and we have read all that it sent.
+priv fn nothing_left(mut o: Ordered, deadline: u64) -> bool needs { std.sys.Clock } {
+    if o.consumer.len() == 0 || o.js.conn.status() != .Connected { return false }
+    match move (try hurried(o.js, deadline, o.patience).consumer_info(o.stream, o.consumer)) {
+        .Ok(info) => info.pending == 0 && info.delivered.consumer_seq <= o.consumer_seq,
+        .Err(err) => {
+            grow_patience(mut o, err)
+            false
+        }
+    }
+}
+
+/// Gives the next request more time if this one had too little.
+priv fn grow_patience(mut o: Ordered, err: Error) { if err is .Timeout(_) { o.patience = std.num.min<u64>(o.patience * 2, std.num.max<u64>(nanos(o.js.timeout), 1_000_000_000)) } }
+
 /// The next message if it is the expected one, or `.None` if some are missing.
 priv fn ordered_step(mut o: Ordered, deadline: u64) -> Option<Msg> needs { std.sys.Clock } fails { Error } {
     match move std.mem.replace(mut o.reader, .None) {
         .Some(reader) => {
             let got = try read_next(o.js, mut reader, deadline)
+            // A stream made again may still be filling up with what we have seen.
+            while got is .Ok(.Some(m)) && is_repeated(mut o, m) { got = try read_next(o.js, mut reader, deadline) }
             drop_old(o.js, std.mem.replace(mut o.reader, .Some(move reader)))
             let .Some(msg) = got? else { return .None }
             let info = msg.info()?
-            if info.consumer_seq != o.consumer_seq + 1 { return .None }
+            if info.consumer_seq != std.u64.saturating_add(o.consumer_seq, 1) { return .None }
             o.consumer_seq = info.consumer_seq
             o.stream_seq = info.stream_seq
+            o.seen_at = .Some(info.time)
             .Some(msg)
         }
         .None => .None,
     }
 }
 
+/// Whether a message is older than where to go on in a stream made again. If so, counts it as read.
+priv fn is_repeated(mut o: Ordered, msg: Msg) -> bool {
+    let .Some(since) = o.since else { return false }
+    let info = msg.info() ?? return false
+    if info.time.ns >= since.ns || info.consumer_seq != std.u64.saturating_add(o.consumer_seq, 1) { return false }
+    o.consumer_seq = info.consumer_seq
+    o.stream_seq = info.stream_seq
+    true
+}
+
 priv fn recover(mut o: Ordered, deadline: u64) needs { std.sys.Clock } fails { Error } {
-    loop (attempt: u64 = 1) {
-        let done = try restart(mut o)
-        let .Err(err) = done else { return }
-        if o.js.conn.status() == .Closed || (o.options.max_resets > 0 && attempt >= o.options.max_resets) { fail err }
-        if expired(deadline) { fail .Timeout("no message in time") }
+    loop {
+        // An earlier call may have ended during the pause.
+        let now = std.sys.Clock.now()
+        let until = std.num.min<u64>(o.retry_at, deadline)
+        if until > now { std.sys.Clock.sleep(std.time.Duration { ns: (until - now).to_i64() }) }
+        if o.retry_at > deadline { fail .Timeout("no message in time") }
+        let timeout = hurried(o.js, deadline, o.patience).timeout
+        let done = try restart(mut o, timeout)
+        let .Err(err) = done else {
+            o.failures = 0
+            o.retry_at = 0
+            return
+        }
+        grow_patience(mut o, err)
+        o.failures += 1
+        if o.js.conn.status() == .Closed || (o.options.max_resets > 0 && o.failures >= o.options.max_resets) {
+            o.failures = 0
+            o.retry_at = 0
+            fail err
+        }
         // The stream may be gone for good, but it may also just have no leader.
-        std.sys.Clock.sleep(std.time.seconds(std.num.min<u64>(attempt, 10).to_i64()))
-        continue(attempt + 1)
+        o.retry_at = deadline_after(std.time.seconds(std.num.min<u64>(o.failures, 10).to_i64()))
+        if expired(deadline) { fail .Timeout("no message in time") }
     }
 }
 
@@ -550,6 +762,10 @@ pub struct Pushed {
     priv js: view JetStream,
     priv sub: Subscription,
     priv heartbeat: std.time.Duration,
+    /// What subjects for flow control contain.
+    priv flow: str,
+    /// When silence starts to mean trouble; zero before the first read.
+    priv quiet_until: std.sync.Atomic<u64>,
 }
 
 /// Reads a push consumer, which must have a `deliver_subject`. Pull consumers are the better
@@ -558,7 +774,7 @@ pub fn JetStream.push(js: JetStream, stream: str, consumer: str) -> Pushed from 
     let config = js.consumer_info(stream, consumer)?.config
     if config.deliver_subject.len() == 0 { fail .Invalid("consumer is not a push consumer") }
     let sub = js.conn.subscribe(config.deliver_subject, SubscribeOptions { queue: config.deliver_group.clone() })?
-    Pushed { js, sub: move sub, heartbeat: config.idle_heartbeat }
+    Pushed { js, sub: move sub, heartbeat: config.idle_heartbeat, flow: ".$stream.$consumer.", quiet_until: std.sync.Atomic.new(0) }
 }
 
 /// Stops reading.
@@ -577,26 +793,37 @@ pub fn Pushed.next_timeout(p: Pushed, timeout: std.time.Duration) -> Msg needs {
 }
 
 priv fn quiet_limit(heartbeat: std.time.Duration) -> u64 needs { std.sys.Clock } {
-    if heartbeat.ns > 0 { deadline_after(std.time.Duration { ns: heartbeat.ns * 2 }) } else { std.u64.MAX }
+    // Any client that may make consumers chooses this, so it can be absurdly long.
+    if heartbeat.ns > 0 { std.u64.saturating_add(std.sys.Clock.now(), nanos(heartbeat) * 2) } else { std.u64.MAX }
 }
 
 priv fn pushed_until(p: Pushed, deadline: u64) -> Msg needs { std.sys.Clock } fails { Error } {
-    let quiet_until = quiet_limit(p.heartbeat)
+    // This lasts from call to call, or short timeouts would never notice the silence.
+    if p.quiet_until.load(.Relaxed) == 0 { p.quiet_until.store(quiet_limit(p.heartbeat), .Relaxed) }
     loop {
+        let quiet_until = p.quiet_until.load(.Relaxed)
         let .Some(msg) = wait_msg(p.js, p.sub, std.num.min<u64>(deadline, quiet_until))? else {
+            // Other tasks with this reader may have got something meanwhile.
+            if expired(quiet_until) && expired(p.quiet_until.load(.Relaxed)) {
+                p.quiet_until.store(quiet_limit(p.heartbeat), .Relaxed)
+                fail .NoHeartbeat
+            }
             if expired(deadline) { fail .Timeout("no message in time") }
-            if expired(quiet_until) { fail .NoHeartbeat }
             continue
         }
-        quiet_until = quiet_limit(p.heartbeat)
+        p.quiet_until.store(quiet_limit(p.heartbeat), .Relaxed)
         match read_note(msg) {
             .Data => return msg,
             .Failed(err) => fail err,
             _ => {
                 // The server waits for these answers before it sends more.
-                if msg.reply.len() > 0 { p.js.conn.publish(msg.reply, "")? }
-                if msg.header("Nats-Consumer-Stalled") is .Some(subject) { p.js.conn.publish(subject, "")? }
+                if is_flow(p, msg.reply) { p.js.conn.publish(msg.reply, "")? }
+                if msg.header("Nats-Consumer-Stalled") is .Some(subject) && is_flow(p, subject) { p.js.conn.publish(subject, "")? }
             }
         }
     }
 }
+
+/// Whether a subject is for the flow control of this consumer. Others may be able to publish to
+/// our subject, and must not get us to publish anywhere else.
+priv fn is_flow(p: Pushed, subject: str) -> bool { subject.starts_with("$$JS.FC.") && subject.contains(p.flow) && !has_blank_or_control(subject) }

@@ -60,8 +60,8 @@ automatically.
 ## Encryption and login
 
 A `tls://` URL, `TlsConfig.required` or a server that insists turns on TLS, checked against the
-system's trusted certificates or the ones you give in `TlsConfig.roots`. For NKEY and JWT logins,
-read the file and pass its text on:
+system's trusted certificates or the ones you give in `TlsConfig.roots`, which also requires TLS. For
+NKEY and JWT logins, read the file and pass its text on:
 
 ```rust
 let config = nats.Config.from_url("tls://nats.example.com")?
@@ -71,7 +71,11 @@ config.creds = .Some(nats.Creds.parse(std.sys.Fs.read_text("user.creds")?)?)
 When a JWT is about to expire, `conn.set_creds` replaces it for the next login.
 
 - **Blood's TLS has not been audited.** Its authors say not to rely on it in production yet.
+- If a connection switches to TLS after the server's greeting, other cluster members are only found
+  with NATS 2.12 or newer: the list in the greeting could be forged.
 - TLS 1.3 only, and no client certificates: Blood supports neither TLS 1.2 nor the latter.
+- Don't count on the server to insist: with a `nats://` URL, somebody on the way can remove that from
+  its greeting, and then passwords go out in plain text. `tls://` always encrypts.
 - Without TLS, passwords and tokens are sent as plain text. NKEY secrets never leave the program.
 
 ## WebSocket
@@ -85,7 +89,8 @@ config.web = nats.WebConfig { compression: true, headers: [nats.Header { name: "
 ```
 
 `conn.set_web_headers` replaces the headers for the next connection. The server needs a `websocket`
-section in its configuration, with `compression: true` to compress. NATS login works as usual.
+section in its configuration, with `compression: true` to compress. NATS login works as usual. If
+its `max_pending` is over 128 MiB, raise `WebConfig.max_compressed` too.
 
 ## JetStream
 
@@ -139,7 +144,10 @@ let data = files.get("report")?
   delivers what is there, then `Update.CaughtUp`, then every change.
 - **Objects** can have any size. `start_put` and `open` handle them piece by piece, and reading
   checks the data against its hash. There are links, descriptions, `list`, `watch` and `seal`.
-- **Lifetimes of single keys** need `limit_marker_ttl` on the bucket, and can't be shorter than it.
+  Renaming copies the data, so a large object takes a while and needs twice the space meanwhile.
+  Whoever may write to a bucket can also destroy what others keep there, so give strangers their own.
+- **Lifetimes of single keys** need `limit_marker_ttl` on the bucket, and can't be shorter than it if
+  the bucket keeps more than one revision.
 
 Both use the same format as other NATS clients.
 

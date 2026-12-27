@@ -244,7 +244,7 @@ priv fn start_web(mut w: Wire, server: Server, config: WebConfig, deadline: u64)
         read_some(mut w, mut answer, deadline)?
         let end = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
         if end < answer.len() {
-            let web = new_web(random_32()?, read_upgrade(answer.view_of()[0..end], key)? && config.compression)
+            let web = new_web(random_32()?, read_upgrade(answer.view_of()[0..end], key)? && config.compression, config.max_compressed)
             web.raw_in.push_bytes(answer.view_of()[end + 4..])
             w.web = .Some(web)
             return
