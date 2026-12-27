@@ -8,6 +8,8 @@ priv const READS_PER_TURN: u64 = 16
 priv const WRITE_PER_TURN: u64 = 1_048_576
 
 priv const LONGEST_WAIT_NS: u64 = 3_600_000_000_000
+/// PONGs that may wait to be sent. More would let a server that doesn't read them fill our memory.
+priv const MAX_ANSWERS: u64 = 1_000
 
 priv struct Io {
     poll: std.sys.Poller,
@@ -128,6 +130,7 @@ priv fn go_offline(mut io: Io, c: Conn, reason: Error) {
         st.tx = move keep
         st.asked = 0
         st.told = st.tx.len()
+        st.answers = 0
         st.denied.clear()
         st.online = false
         st.pings = 0
@@ -336,6 +339,7 @@ priv fn send_queued(mut io: Io, mut w: Wire, c: Conn) -> bool needs { std.sys.Ne
                 std.mem.swap(mut st.tx, mut io.out)
                 st.asked = 0
                 st.told = 0
+                st.answers = 0
             } }
             if io.out.is_empty() { return wire_flush(mut w)? }
             let _ = c.room.try_send(())
@@ -396,7 +400,10 @@ priv fn receive(mut io: Io, c: Conn) fails { Error } {
 priv fn handle(mut st: State, events: std.sync.Channel<Event>, move frame: Frame) -> Option<Error> {
     match move frame {
         .Message(msg) => deliver(mut st, events, move msg),
-        .Ping => st.tx.push_str("PONG\r\n"),
+        .Ping => if st.answers < MAX_ANSWERS {
+            st.answers += 1
+            st.tx.push_str("PONG\r\n")
+        },
         .Pong => pong(mut st),
         .Info(info) => {
             if info.lame_duck && !st.info.lame_duck { let _ = events.try_send(.LameDuck) }

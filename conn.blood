@@ -105,6 +105,8 @@ priv linear struct State {
     /// Bytes in `tx` from callers with a time limit, and from those without. See `enqueue`.
     asked: u64,
     told: u64,
+    /// PONGs in `tx`.
+    answers: u64,
     /// Subjects the server lately refused to publish to; see `was_denied`.
     denied: Vec<str>,
     /// Handed out by [[Conn.new_inbox]].
