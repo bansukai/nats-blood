@@ -17,18 +17,7 @@ These follow `blood guide style`, `naming` and `effects`.
 - **`std.time.Duration` for time**, not milliseconds in a `u64`.
 - **`try_next` never waits**; `next` does. Typed errors in `fails`, and `needs` for every service.
 
-A sketch, not final:
-
-```rust
-nats.connect(nats.Config { servers: ["nats://127.0.0.1:4222"] }) { conn =>
-    try {
-        let sub = conn.subscribe("orders.*")?
-        conn.publish("orders.new", "42")?
-        let msg = sub.next(std.time.seconds(1))?
-        msg.text()
-    }
-}?
-```
+The README shows the result.
 
 ## Design: one task owns the socket
 
@@ -40,8 +29,6 @@ one connection in about 35 ms, and a failing block still stopped the I/O task. I
 limit: in Blood 0.0.25 a function that uses tasks can't forward its block's failure with `?`, so
 the block returns a `Result`.
 
-This replaces today's `Client`. The protocol code and its tests stay.
-
 ## Phases
 
 Each phase ends usable, tested in memory and against real servers.
@@ -49,7 +36,7 @@ Each phase ends usable, tested in memory and against real servers.
 | # | Phase | Contents |
 |---|---|---|
 | 0 | Core protocol (**done**) | Publish, subscribe, queue groups, headers, request/reply, user/password and token login |
-| 1 | Shared connection | I/O task, sharing between tasks, keep-alive pings, batched writes, flush, drain, auto-unsubscribe, pending limits, statistics, round-trip time, many requests at once |
+| 1 | Shared connection (**done**) | I/O task, sharing between tasks, keep-alive pings, batched writes, flush, drain, auto-unsubscribe, pending limits, statistics, round-trip time, many requests at once |
 | 2 | Staying connected | Server lists and discovery, backoff with jitter, restored subscriptions, buffering while offline, retry on first connect, lame-duck and other events, forced reconnect |
 | 3 | Security | TLS 1.3, TLS-first handshake, custom roots, NKEY, JWT and `.creds` files |
 | 4 | JetStream | Stream and consumer management, publish with acks (one at a time or many), pull consumers (fetch, continuous), all ack types, ordered and push consumers |

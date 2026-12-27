@@ -1,0 +1,372 @@
+/// A NATS connection shared by any number of tasks. [[connect]] runs one background task that owns
+/// the socket; everything here queues work for it or waits for what it receives.
+namespace nats
+
+/// Publishers wait once this much is queued, so a slow network can't use up all memory.
+priv const MAX_QUEUED: u64 = 8_388_608
+priv const MAX_EVENTS: u64 = 256
+
+/// Something that happened to the connection outside any one call.
+@derive(Eq, Show)
+pub enum Event {
+    /// The server refused something but kept the connection, such as a publish without permission.
+    ServerError(str),
+    /// A subscription is not read fast enough and has started to lose messages.
+    SlowConsumer { subject: str },
+    /// The server is about to shut down.
+    LameDuck,
+}
+
+/// Traffic counted since connecting.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub in_msgs: u64 = 0,
+    pub in_bytes: u64 = 0,
+    pub out_msgs: u64 = 0,
+    pub out_bytes: u64 = 0,
+}
+
+pub struct PublishOptions {
+    pub headers: Vec<Header> = [],
+    /// Subject that receivers should answer to.
+    pub reply: str = "",
+}
+
+pub struct SubscribeOptions {
+    /// Queue group: each message goes to one member of the group. Empty for none.
+    pub queue: str = "",
+    /// Ends the subscription after this many messages; 0 for no limit.
+    pub max_msgs: u64 = 0,
+    /// Unread messages to keep; newer ones are dropped once it is full.
+    pub max_pending_msgs: u64 = 65_536,
+    /// Unread payload bytes to keep; newer messages are dropped once it is full.
+    pub max_pending_bytes: u64 = 67_108_864,
+}
+
+/// Counters shared by a subscription and the I/O task.
+priv struct Meter {
+    pending_bytes: std.sync.Atomic<u64>,
+    dropped: std.sync.Atomic<u64>,
+}
+
+/// The I/O task's end of a subscription.
+priv linear struct Route {
+    sink: std.sync.Sink<Msg>,
+    meter: Shared<Meter>,
+    subject: str,
+    max_msgs: u64,
+    max_pending_bytes: u64,
+    received: u64,
+    slow: bool,
+}
+
+/// A `flush` waiting for the PONG that brings the total to `target`.
+priv linear struct Waiter {
+    target: u64,
+    sink: std.sync.Sink<()>,
+}
+
+/// Everything tasks and the I/O task share, behind one lock that is never held during I/O.
+priv linear struct State {
+    waker: Option<std.sys.Waker>,
+    tx: std.bytes.Bytes,
+    info: ServerInfo,
+    routes: std.SlotMap<Route>,
+    requests: std.SlotMap<std.sync.Sink<Msg>>,
+    waiters: std.SlotMap<Waiter>,
+    inbox: str,
+    inbox_ready: bool,
+    pings: u64,
+    pongs: u64,
+    stats: Stats,
+    draining: bool,
+    stopping: bool,
+    ended: Option<Error>,
+}
+
+/// A live connection, valid inside the [[connect]] block. Tasks can borrow it freely.
+pub struct Conn {
+    priv state: std.sync.Mutex<State>,
+    priv events: std.sync.Channel<Event>,
+    /// Signals that queued data has gone out.
+    priv room: std.sync.Channel<()>,
+    priv ping_interval: std.time.Duration,
+    priv max_pings_out: u64,
+    priv close_timeout: std.time.Duration,
+}
+
+/// A stream of messages. Give it back with [[Conn.unsubscribe]].
+pub struct Subscription {
+    priv messages: std.sync.Channel<Msg>,
+    priv meter: Shared<Meter>,
+    priv key: std.SlotMap.Key<Route>,
+}
+
+// Queueing work
+
+priv fn wake(st: State) {
+    if st.waker is .Some(w) { w.wake() }
+}
+
+/// The reason the connection ended.
+priv fn end_reason(c: Conn) -> Error {
+    c.state.with { mut st => if st.ended is .Some(err) { err.clone() } else { Error.Closed } }
+}
+
+/// Runs `write` on the output buffer once there is room. The I/O task only needs waking when the
+/// buffer was empty: otherwise it already knows there is work.
+priv fn enqueue(c: Conn, write: (mut State) -> Result<(), Error> from { write }) fails { Error } {
+    loop {
+        let queued: Result<bool, Error> = c.state.with { mut st => {
+            if st.ended is .Some(err) {
+                .Err(err.clone())
+            } else if st.stopping {
+                .Err(.Closed)
+            } else if st.tx.len() >= MAX_QUEUED {
+                .Ok(false)
+            } else {
+                let idle = st.tx.is_empty()
+                let wrote = write(mut st)
+                if idle { wake(st) }
+                match move wrote { .Ok(_) => .Ok(true), .Err(err) => .Err(err) }
+            }
+        } }
+        if queued? { return }
+        // Several publishers may be waiting for one signal, so look again soon in any case.
+        // In a cancelled task the wait returns at once, so give up instead of spinning.
+        let _ = c.room.recv_timeout(10_000_000)
+        if std.tasks.scope_cancelled() { fail .Closed }
+    }
+}
+
+// Publishing
+
+/// Queues a message. It is sent in the background; use [[Conn.flush]] to know the server has it.
+pub fn Conn.publish(c: Conn, subject: str, payload: [u8], options: PublishOptions = PublishOptions {}) fails { Error } {
+    check_subject(subject, false)?
+    if options.reply.len() > 0 { check_subject(options.reply, false)? }
+    enqueue(c) { mut st => try queue_publish(mut st, subject, options.reply, options.headers, payload) }?
+}
+
+/// Answers a message that has a reply subject.
+pub fn Conn.respond(c: Conn, msg: Msg, payload: [u8]) fails { Error } {
+    if msg.reply.len() == 0 { fail .Invalid("message has no reply subject") }
+    c.publish(msg.reply, payload)?
+}
+
+priv fn queue_publish(mut st: State, subject: str, reply: str, headers: Vec<Header>, payload: [u8]) fails { Error } {
+    if headers.len() > 0 && !st.info.headers { fail .Unsupported("server does not support headers") }
+    encode_pub(mut st.tx, subject, reply, headers, payload, st.info.max_payload)?
+    st.stats.out_msgs += 1
+    st.stats.out_bytes += payload.len()
+}
+
+// Subscribing
+
+/// Subscribes to `subject`, which may use the wildcards `*` and `>`.
+pub fn Conn.subscribe(c: Conn, subject: str, options: SubscribeOptions = SubscribeOptions {}) -> Subscription fails { Error } {
+    check_subject(subject, true)?
+    if options.queue.len() > 0 { check_queue(options.queue)? }
+    let messages = std.sync.Channel.new<Msg>(std.num.max<u64>(options.max_pending_msgs, 1))
+    let meter = Shared.new(Meter { pending_bytes: std.sync.Atomic.new(0), dropped: std.sync.Atomic.new(0) })
+    let added: Result<std.SlotMap.Key<Route>, Error> = c.state.with { mut st => {
+        if st.ended is .Some(err) { return .Err(err.clone()) }
+        if st.stopping || st.draining { return .Err(.Closed) }
+        let idle = st.tx.is_empty()
+        let key = st.routes.insert(Route {
+            sink: messages.sink(),
+            meter: meter.share(),
+            subject: subject.clone(),
+            max_msgs: options.max_msgs,
+            max_pending_bytes: options.max_pending_bytes,
+            received: 0,
+            slow: false,
+        })
+        encode_sub(mut st.tx, subject, options.queue, sid_of(key))
+        if options.max_msgs > 0 { encode_unsub(mut st.tx, sid_of(key), options.max_msgs) }
+        if idle { wake(st) }
+        .Ok(key)
+    } }
+    match added {
+        .Ok(key) => Subscription { messages: move messages, meter: move meter, key },
+        .Err(err) => {
+            std.sync.Channel.release(move messages)
+            meter.release()
+            fail err
+        }
+    }
+}
+
+/// Wire id of a route. 0 is the shared inbox for request replies.
+priv fn sid_of(key: std.SlotMap.Key<Route>) -> u64 { key.raw() + 1 }
+
+/// Ends a subscription and discards its unread messages.
+pub fn Conn.unsubscribe(c: Conn, move sub: Subscription) {
+    let Subscription { messages, meter, key } = move sub
+    c.state.with { mut st => {
+        if st.routes.remove(key) is .Some(route) {
+            end_route(move route)
+            if st.ended is .None {
+                let idle = st.tx.is_empty()
+                encode_unsub(mut st.tx, sid_of(key), 0)
+                if idle { wake(st) }
+            }
+        }
+    } }
+    std.sync.Channel.release(move messages)
+    meter.release()
+}
+
+priv fn end_route(move route: Route) {
+    let Route { sink, meter, .. } = move route
+    sink.close()
+    sink.release()
+    meter.release()
+}
+
+priv fn taken(s: Subscription, size: u64) {
+    s.meter.with { m => { let _ = m.pending_bytes.fetch_sub(size, .Relaxed) } }
+}
+
+/// Waits for the next message. `.None` means the subscription has ended and nothing is left to
+/// read, so `while sub.next() is .Some(msg)` reads everything.
+pub fn Subscription.next(s: Subscription) -> Option<Msg> {
+    let got: Option<Msg> = try { .Some(s.messages.recv()?) } catch { std.sync.ChannelClosed => .None }
+    if got is .Some(msg) { taken(s, msg.payload.len()) }
+    got
+}
+
+/// Waits for the next message, failing with `Timeout` or `SubscriptionEnded`.
+pub fn Subscription.next_timeout(s: Subscription, timeout: std.time.Duration) -> Msg fails { Error } {
+    let got = s.messages.recv_timeout(nanos(timeout))
+    if got is .Err(.Closed) { fail .SubscriptionEnded }
+    let .Some(msg) = got.ok() else { fail .Timeout("no message in time") }
+    taken(s, msg.payload.len())
+    msg
+}
+
+/// The next message if one has already arrived.
+pub fn Subscription.try_next(s: Subscription) -> Option<Msg> {
+    let got = s.messages.try_recv().ok()
+    if got is .Some(msg) { taken(s, msg.payload.len()) }
+    got
+}
+
+/// Unread messages.
+pub fn Subscription.len(s: Subscription) -> u64 { s.messages.len() }
+
+/// Messages lost because they were not read fast enough.
+pub fn Subscription.dropped(s: Subscription) -> u64 { s.meter.with { m => m.dropped.load(.Relaxed) } }
+
+// Waiting for the server
+
+/// Waits until the server has processed everything queued before this call.
+pub fn Conn.flush(c: Conn, timeout: std.time.Duration) fails { Error } {
+    let done = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move done)
+    let added: Result<std.SlotMap.Key<Waiter>, Error> = c.state.with { mut st => {
+        if st.ended is .Some(err) { return .Err(err.clone()) }
+        let idle = st.tx.is_empty()
+        st.tx.push_str("PING\r\n")
+        st.pings += 1
+        let key = st.waiters.insert(Waiter { target: st.pings, sink: done.sink() })
+        if idle { wake(st) }
+        .Ok(key)
+    } }
+    let key = added?
+    match done.recv_timeout(nanos(timeout)) {
+        .Ok(_) => (),
+        .Err(why) => {
+            c.state.with { mut st => { if st.waiters.remove(key) is .Some(w) { end_waiter(move w) } } }
+            if why is .Closed { fail end_reason(c) }
+            fail .Timeout("server did not answer in time")
+        }
+    }
+}
+
+priv fn end_waiter(move w: Waiter) {
+    let Waiter { sink, .. } = move w
+    sink.release()
+}
+
+/// Measures the time for a round trip to the server.
+pub fn Conn.rtt(c: Conn, timeout: std.time.Duration) -> std.time.Duration needs { std.sys.Clock } fails { Error } {
+    let start = std.sys.Clock.now()
+    c.flush(timeout)?
+    std.time.Duration { ns: (std.sys.Clock.now() - start).to_i64() }
+}
+
+/// Stops receiving without losing anything: the server stops sending, every message already sent
+/// is delivered, and each subscription ends once it has been read. Publishing still works, so
+/// tasks can answer what they have left.
+pub fn Conn.drain(c: Conn, timeout: std.time.Duration) fails { Error } {
+    enqueue(c) { mut st => {
+        st.draining = true
+        for key in st.routes.keys_view() { encode_unsub(mut st.tx, sid_of(key), 0) }
+        .Ok(())
+    } }?
+    c.flush(timeout)?
+    c.state.with { mut st => end_routes(mut st) }
+}
+
+priv fn end_routes(mut st: State) {
+    std.mem.replace(mut st.routes, std.SlotMap.new<Route>()).into_values().drain_with(end_route)
+}
+
+// Request/reply
+
+/// Sends a request and waits for the first reply. Fails with `NoResponders` if nobody is
+/// listening, or `Timeout` if nobody answers in time. Any number of tasks can do this at once.
+pub fn Conn.request(c: Conn, subject: str, payload: [u8], timeout: std.time.Duration, headers: Vec<Header> = []) -> Msg fails { Error } {
+    check_subject(subject, false)?
+    let answer = std.sync.Channel.new<Msg>(1)
+    defer std.sync.Channel.release(move answer)
+    let added: Result<std.SlotMap.Key<std.sync.Sink<Msg>>, Error> = c.state.with { mut st => {
+        if st.ended is .Some(err) { return .Err(err.clone()) }
+        let idle = st.tx.is_empty()
+        if !st.inbox_ready {
+            // All replies share one subscription.
+            encode_sub(mut st.tx, "${st.inbox}*", "", 0)
+            st.inbox_ready = true
+        }
+        let key = st.requests.insert(answer.sink())
+        let queued: Result<(), Error> = try queue_publish(mut st, subject, "${st.inbox}${key.raw()}", headers, payload)
+        if idle { wake(st) }
+        match move queued {
+            .Ok(_) => .Ok(key),
+            .Err(err) => {
+                if st.requests.remove(key) is .Some(sink) { sink.release() }
+                .Err(err)
+            }
+        }
+    } }
+    let key = added?
+    match move answer.recv_timeout(nanos(timeout)) {
+        .Ok(msg) => {
+            if msg.status == 503 && msg.payload.len() == 0 { fail .NoResponders }
+            msg
+        }
+        .Err(why) => {
+            c.state.with { mut st => { if st.requests.remove(key) is .Some(sink) { sink.release() } } }
+            if why is .Closed { fail end_reason(c) }
+            fail .Timeout("no reply in time")
+        }
+    }
+}
+
+// Looking at the connection
+
+/// The next event, if there is one. Only the first 256 unread events are kept.
+pub fn Conn.try_next_event(c: Conn) -> Option<Event> { c.events.try_recv().ok() }
+
+/// Waits for the next event; `.None` means the connection has ended.
+pub fn Conn.next_event(c: Conn) -> Option<Event> {
+    try { .Some(c.events.recv()?) } catch { std.sync.ChannelClosed => .None }
+}
+
+pub fn Conn.server_info(c: Conn) -> ServerInfo { c.state.with { mut st => st.info.clone() } }
+
+pub fn Conn.stats(c: Conn) -> Stats { c.state.with { mut st => st.stats } }
+
+/// False once the connection has failed or shut down.
+pub fn Conn.is_open(c: Conn) -> bool { c.state.with { mut st => st.ended is .None && !st.stopping } }

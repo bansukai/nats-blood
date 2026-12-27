@@ -5,11 +5,13 @@ priv const READ_CHUNK: u64 = 65_536
 /// Longest single wait, so a cancelled task notices promptly.
 priv const POLL_SLICE_NS: u64 = 100_000_000
 
-/// A deadline `ms` from now; `std.u64.MAX` never expires.
-priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
-    if ms == std.u64.MAX { return ms }
-    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000))
+/// A deadline `d` from now.
+priv fn deadline_after(d: std.time.Duration) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), nanos(d))
 }
+
+/// Negative durations count as zero.
+priv fn nanos(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
 
 priv fn expired(deadline: u64) -> bool needs { std.sys.Clock } {
     deadline != std.u64.MAX && std.sys.Clock.now() >= deadline

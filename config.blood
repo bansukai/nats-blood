@@ -11,12 +11,14 @@ pub struct Config {
     pub name: str = "",
     /// Whether the server sends this client its own matching messages.
     pub echo: bool = true,
-    pub connect_timeout_ms: u64 = 5_000,
-    pub write_timeout_ms: u64 = 10_000,
-    /// Unread messages kept per subscription; newer ones are dropped once it is full.
-    pub max_pending_msgs: u64 = 65_536,
-    /// Unread bytes kept per subscription; newer messages are dropped once it is full.
-    pub max_pending_bytes: u64 = 67_108_864,
+    /// Limit for connecting and logging in.
+    pub connect_timeout: std.time.Duration = std.time.seconds(5),
+    /// How often to check that the server is still there.
+    pub ping_interval: std.time.Duration = std.time.seconds(120),
+    /// Unanswered PINGs allowed before the connection counts as dead.
+    pub max_pings_out: u64 = 2,
+    /// How long to keep sending queued data after the [[connect]] block ends.
+    pub close_timeout: std.time.Duration = std.time.seconds(5),
 }
 
 /// Hides the password and token.

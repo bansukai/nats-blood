@@ -1,0 +1,139 @@
+/// The whole client with real tasks and sockets, against a small fake server on localhost.
+namespace nats
+
+@derive(Copy, Eq)
+priv enum Server {
+    /// Answers PINGs and every request with its own payload.
+    Echo,
+    /// Goes quiet after login.
+    Silent,
+    /// Hangs up when it sees a publish.
+    HangUp,
+}
+
+/// Accepts one connection and plays `mode` until the client hangs up. Returns all it received.
+priv fn serve(listener: std.os.Fd, mode: Server) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "INFO {\"max_payload\":1000000,\"headers\":true}\r\n")?
+    let all_of = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let logged_in = false
+    while std.sys.Net.recv_upto(fd, mut all_of, 65_536)? > 0 {
+        loop {
+            let nl = std.bytes.find_byte(all_of, at, all_of.len(), '\n')
+            if nl == all_of.len() { break }
+            let line = std.bytes.to_str(all_of.view_of()[at..nl + 1])?
+            if line.starts_with("PUB ") {
+                if mode is .HangUp { return all_of.to_str()? }
+                let w = line.trim().split(" ")
+                let size = std.num.parse_u64(w[w.len() - 1]) ?? 0
+                if all_of.len() < nl + 1 + size + 2 { break }
+                let body = std.bytes.to_str(all_of.view_of()[nl + 1..nl + 1 + size])?
+                if w.len() == 4 && mode is .Echo { std.sys.Net.send(fd, "MSG ${w[2]} 0 $size\r\n$body\r\n")? }
+                at = nl + 1 + size + 2
+                continue
+            }
+            if line == "PING\r\n" && (mode is .Echo || !logged_in) {
+                std.sys.Net.send(fd, "PONG\r\n")?
+                logged_in = true
+            }
+            at = nl + 1
+        }
+    }
+    all_of.to_str()?
+}
+
+/// Runs `body` as a client of a fake server, returning its result and what the server received.
+priv fn against<T: std.Portable>(mode: Server, config: Config, body: (Conn) -> T from { body }) -> (T, str)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { serve(listener, mode) ?? "(server failed)" }
+        let got: Result<T, Error> = try connect(Config { port, ..config.clone() }) { c => body(c) }
+        let seen = server.join_ok()
+        (got?, seen)
+    }
+}
+
+priv fn soon() -> std.time.Duration { std.time.seconds(5) }
+
+test "everything published before the block ends arrives" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (sent, seen) = against(.Echo, Config {}) { c => {
+            let ok = true
+            for i in 0..5_000 { if (try c.publish("a", "$i")) is .Err(_) { ok = false } }
+            ok
+        } }?
+        assert sent && seen.ends_with("PUB a 4\r\n4999\r\n")
+    }
+}
+
+priv fn ask(c: Conn, from: u64) -> bool fails { Error } {
+    for i in from..from + 200 {
+        let reply = c.request("svc", "$i", soon())?
+        if (reply.text() ?? "") != "$i" { return false }
+    }
+    true
+}
+
+test "tasks share a connection and get their own replies" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (ok, seen) = against(.Echo, Config {}) { c => {
+            let r: Result<bool, Error> = try {
+                let (x, y, z) = all { ask(c, 0)?, ask(c, 1_000)?, ask(c, 2_000)? }
+                .Ok(x && y && z)
+            } catch { err => .Err(err) }
+            r
+        } }?
+        assert ok == .Ok(true)
+        // All of them used one subscription for replies.
+        assert seen.split("SUB _INBOX.").len() == 2
+    }
+}
+
+test "a silent server ends every wait" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (ok, _) = against(.Silent, Config { ping_interval: std.time.millis(20) }) { c => {
+            let asked = try c.request("svc", "x", soon())
+            let flushed = try c.flush(soon())
+            asked == .Err(.Stale) && flushed == .Err(.Stale) && c.next_event() is .None && !c.is_open()
+        } }?
+        assert ok
+    }
+}
+
+test "a request times out without hurting the connection" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (ok, _) = against(.Silent, Config {}) { c => {
+            let asked = try c.request("svc", "x", std.time.millis(20))
+            asked is .Err(.Timeout(_)) && c.is_open()
+        } }?
+        assert ok
+    }
+}
+
+test "a lost connection ends subscriptions and calls" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (ok, _) = against(.HangUp, Config {}) { c => {
+            let r: Result<bool, Error> = try {
+                let sub = c.subscribe("a")?
+                defer c.unsubscribe(move sub)
+                c.publish("a", "x")?
+                let ended = sub.next() is .None
+                .Ok(ended && (try c.publish("a", "y")) is .Err(.Io(_)))
+            } catch { err => .Err(err) }
+            r
+        } }?
+        assert ok == .Ok(true)
+    }
+}
+
+test "nobody listening is an error, not a hang" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let r: Result<bool, Error> = try connect(Config { port: 1 }) { _c => true }
+        assert r is .Err(.Io(_))
+    }
+}

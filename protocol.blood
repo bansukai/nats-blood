@@ -48,6 +48,8 @@ pub struct ServerInfo {
     pub headers: bool = false,
     pub auth_required: bool = false,
     pub tls_required: bool = false,
+    /// The server is about to shut down.
+    @std.Json(rename: "ldm") pub lame_duck: bool = false,
 }
 
 @derive(std.Json)

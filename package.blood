@@ -1,7 +1,8 @@
-/// A synchronous core NATS client in pure Blood: publish, subscribe, queue groups, headers and
+/// A core NATS client in pure Blood that tasks can share: publish, subscribe, queue groups, headers and
 /// request/reply over plain TCP.
 Package {
     name: "nats"
     version: "0.1.0"
     caps: [.Clock, .Net, .Random]
+    test_caps: [.Scheduler]
 }

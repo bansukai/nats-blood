@@ -9,85 +9,172 @@ priv fn payload_of(n: u64) -> Vec<u8> {
     out
 }
 
-pub fn main() needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } fails { nats.Error, std.sys.IoError, std.Malformed } {
-    let args = std.os.args()
-    let url: str = if args.len() > 0 { args[0].clone() } else { "nats://127.0.0.1:4222" }
-    let a = nats.Client.connect_url(url)?
-    defer a.close()
-    let b = nats.Client.connect_url(url)?
-    defer b.close()
-    std.sys.Stdio.write_out("connected to nats-server ${a.server_info().version}\n")?
+priv fn text(m: nats.Msg) -> str { m.text() ?? "(not text)" }
 
-    // Wildcards, across two connections
-    let sub = b.subscribe("it.*.x")?
-    let rest = b.subscribe("it.>")?
-    b.flush(2_000)?
+priv fn wait() -> std.time.Duration { std.time.seconds(5) }
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn messages(a: nats.Conn, b: nats.Conn) needs { std.sys.Stdio } fails { nats.Error } {
+    let one = b.subscribe("it.*.x")?
+    defer b.unsubscribe(move one)
+    let all_of = b.subscribe("it.>")?
+    defer b.unsubscribe(move all_of)
+    b.flush(wait())?
     a.publish("it.one.x", "1")?
     a.publish("it.two.y", "2")?
-    a.flush(2_000)?
-    let .Some(m) = b.next(sub, 2_000)? else { assert false; return }
-    assert m.subject == "it.one.x" && m.text()? == "1"
-    let .Some(r1) = b.next(rest, 2_000)? else { assert false; return }
-    let .Some(r2) = b.next(rest, 2_000)? else { assert false; return }
-    assert r1.subject == "it.one.x" && r2.subject == "it.two.y"
-    assert b.next(sub, 50)? is .None
-    std.sys.Stdio.write_out("ok wildcards\n")?
+    let m = one.next_timeout(wait())?
+    assert m.subject == "it.one.x" && text(m) == "1"
+    assert all_of.next_timeout(wait())?.subject == "it.one.x"
+    assert all_of.next_timeout(wait())?.subject == "it.two.y"
+    assert one.try_next() is .None
+    say("ok wildcards")
 
-    // Headers
-    let hs = b.subscribe("hdr")?
-    b.flush(2_000)?
-    a.publish_with_headers("hdr", [nats.Header { name: "X-Id", value: "42" }], "body")?
-    let .Some(h) = b.next(hs, 2_000)? else { assert false; return }
-    assert h.header("x-id") == .Some("42") && h.text()? == "body"
-    std.sys.Stdio.write_out("ok headers\n")?
+    let headed = b.subscribe("hdr")?
+    defer b.unsubscribe(move headed)
+    b.flush(wait())?
+    a.publish("hdr", "body", nats.PublishOptions { headers: [nats.Header { name: "X-Id", value: "42" }] })?
+    let h = headed.next_timeout(wait())?
+    assert h.header("x-id") == .Some("42") && text(h) == "body"
+    say("ok headers")
 
-    // The largest allowed payload, and one byte more
     let big = b.subscribe("big")?
-    b.flush(2_000)?
+    defer b.unsubscribe(move big)
+    b.flush(wait())?
     let max = a.server_info().max_payload
     let data = payload_of(max)
     a.publish("big", data)?
-    let .Some(got) = b.next(big, 5_000)? else { assert false; return }
-    assert got.payload == data
+    assert big.next_timeout(wait())?.payload == data
     data.push(0)
     assert (try a.publish("big", data)) is .Err(.PayloadTooLarge { .. })
-    std.sys.Stdio.write_out("ok $max byte payload\n")?
+    say("ok $max byte payload")
 
-    // Many messages, in order
-    let many = b.subscribe("many")?
-    b.flush(2_000)?
-    for i in 0..20_000 { a.publish("many", "$i")? }
-    a.flush(5_000)?
-    for i in 0..20_000 {
-        let .Some(n) = b.next(many, 2_000)? else { assert false; return }
-        assert n.text()? == "$i"
+    let few = b.subscribe("few", nats.SubscribeOptions { max_msgs: 2 })?
+    defer b.unsubscribe(move few)
+    b.flush(wait())?
+    for i in 0..5 { a.publish("few", "$i")? }
+    let got: u64 = 0
+    while few.next() is .Some(_) { got += 1 }
+    assert got == 2
+    say("ok message limit")
+}
+
+/// Four tasks publish through one connection while a fifth reads.
+priv fn shared(a: nats.Conn, b: nats.Conn) needs { std.tasks.Tasks, std.sys.Stdio } fails { nats.Error } {
+    let sub = b.subscribe("many.*")?
+    defer b.unsubscribe(move sub)
+    b.flush(wait())?
+    let (_, _, _, _, ordered) = all {
+        publish_many(a, 0)?,
+        publish_many(a, 1)?,
+        publish_many(a, 2)?,
+        publish_many(a, 3)?,
+        read_many(sub)?,
     }
-    assert b.dropped(many) == 0
-    std.sys.Stdio.write_out("ok 20000 messages in order\n")?
+    assert ordered && sub.dropped() == 0
+    say("ok 100000 messages from 4 tasks, in order per task")
+}
 
-    // A queue group shares messages instead of copying them
-    let q1 = a.queue_subscribe("work", "crew")?
-    let q2 = b.queue_subscribe("work", "crew")?
-    a.flush(2_000)?
-    b.flush(2_000)?
+priv fn publish_many(c: nats.Conn, task: u64) fails { nats.Error } {
+    for i in 0..25_000 { c.publish("many.$task", "$i")? }
+}
+
+priv fn read_many(sub: nats.Subscription) -> bool fails { nats.Error } {
+    let next: Vec<u64> = [0, 0, 0, 0]
+    for _ in 0..100_000 {
+        let m = sub.next_timeout(wait())?
+        let task = std.num.parse_u64(m.subject[5..]) ?? 0
+        if text(m) != "${next[task]}" { return false }
+        next[task] += 1
+    }
+    true
+}
+
+priv fn queue_group(a: nats.Conn, b: nats.Conn) needs { std.sys.Stdio } fails { nats.Error } {
+    let q1 = a.subscribe("work", nats.SubscribeOptions { queue: "crew" })?
+    defer a.unsubscribe(move q1)
+    let q2 = b.subscribe("work", nats.SubscribeOptions { queue: "crew" })?
+    defer b.unsubscribe(move q2)
+    a.flush(wait())?
+    b.flush(wait())?
     for _ in 0..100 { a.publish("work", "job")? }
-    a.flush(2_000)?
-    b.flush(2_000)?
-    let seen: u64 = 0
-    while a.next(q1, 100)? is .Some(_) { seen += 1 }
-    while b.next(q2, 100)? is .Some(_) { seen += 1 }
-    assert seen == 100
-    std.sys.Stdio.write_out("ok queue group\n")?
+    a.flush(wait())?
+    b.flush(wait())?
+    assert q1.len() + q2.len() == 100
+    say("ok queue group")
+}
 
-    b.unsubscribe(rest)?
-    b.flush(2_000)?
-    a.publish("it.gone", "x")?
-    a.flush(2_000)?
-    assert (try b.next(rest, 50)) is .Err(.UnknownSubscription)
-    std.sys.Stdio.write_out("ok unsubscribe\n")?
+/// Several tasks ask at once, and one task in this program answers.
+priv fn requests(a: nats.Conn, b: nats.Conn) needs { std.tasks.Tasks, std.sys.Stdio } fails { nats.Error } {
+    assert (try a.request("nobody.home", "hi", wait())) is .Err(.NoResponders)
+    assert text(a.request("svc.echo", "ping", wait())?).trim() == "pong"
+    let jobs = b.subscribe("double", nats.SubscribeOptions { max_msgs: 1_500 })?
+    defer b.unsubscribe(move jobs)
+    b.flush(wait())?
+    let (_, x, y, z) = all { answer(b, jobs)?, ask(a, 0)?, ask(a, 1_000)?, ask(a, 2_000)? }
+    assert x && y && z
+    say("ok requests from 3 tasks at once")
+}
 
-    assert (try a.request("nobody.home", "hi", 2_000)) is .Err(.NoResponders)
-    assert a.request("svc.echo", "ping", 3_000)?.text()?.trim() == "pong"
-    assert !a.is_closed() && !b.is_closed()
-    std.sys.Stdio.write_out("ok request/reply\nall checks passed\n")?
+priv fn answer(c: nats.Conn, jobs: nats.Subscription) fails { nats.Error } {
+    while jobs.next() is .Some(m) { c.respond(m, "${(std.num.parse_u64(text(m)) ?? 0) * 2}")? }
+}
+
+priv fn ask(c: nats.Conn, from: u64) -> bool fails { nats.Error } {
+    for i in from..from + 500 {
+        if text(c.request("double", "$i", wait())?) != "${i * 2}" { return false }
+    }
+    true
+}
+
+priv fn drains(a: nats.Conn, b: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let sub = b.subscribe("last")?
+    defer b.unsubscribe(move sub)
+    b.flush(wait())?
+    for i in 0..1_000 { a.publish("last", "$i")? }
+    a.flush(wait())?
+    b.drain(wait())?
+    let n: u64 = 0
+    while sub.next() is .Some(_) { n += 1 }
+    assert n == 1_000
+    match move (try b.subscribe("late")) {
+        .Ok(late) => {
+            b.unsubscribe(move late)
+            assert false
+        }
+        .Err(_) => (),
+    }
+    assert a.rtt(wait())?.ns > 0 && a.is_open() && b.is_open()
+    assert a.try_next_event() is .None && b.try_next_event() is .None
+    say("ok drain")
+}
+
+priv fn checks(a: nats.Conn, b: nats.Conn) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    say("connected to nats-server ${a.server_info().version}")
+    messages(a, b)?
+    shared(a, b)?
+    queue_group(a, b)?
+    requests(a, b)?
+    drains(a, b)?
+    say("all checks passed")
+}
+
+priv fn run(url: str) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { nats.Error } {
+    let config = nats.Config.from_url(url)?
+    let outer: Result<Result<(), nats.Error>, nats.Error> = nats.connect(config) { a =>
+        try nats.connect(config) { b => try checks(a, b) }
+    }?
+    let inner = outer?
+    inner?
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let url: str = if args.len() > 0 { args[0].clone() } else { "nats://127.0.0.1:4222" }
+    let done: Result<(), nats.Error> = provide { std.tasks.PoolTasks } { try run(url) }
+    if done is .Err(err) {
+        std.sys.Stdio.eprintln("nats: $err")
+        return 1
+    }
+    0
 }

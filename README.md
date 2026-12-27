@@ -1,49 +1,61 @@
 # NATS client for Blood
 
-A synchronous [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue
-groups, headers and request/reply. Tested with Blood 0.0.25 and NATS server 2.11 and 2.15.
+A [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue groups, headers
+and request/reply, over one connection that any number of tasks can share. Tested with Blood 0.0.25
+and NATS server 2.11 and 2.15. [ROADMAP.md](ROADMAP.md) lists what is still missing compared with the
+Go client.
 
 ```rust
-let client = nats.Client.connect_url("nats://user:password@127.0.0.1:4222")?
-defer client.close()
+priv fn work(conn: nats.Conn) -> str fails { nats.Error } {
+    let sub = conn.subscribe("orders.*")?
+    defer conn.unsubscribe(move sub)
+    conn.publish("orders.new", "42")?
+    let msg = sub.next_timeout(std.time.seconds(1))?
 
-let sub = client.subscribe("orders.*")?
-client.publish("orders.new", "42")?
-if client.next(sub, 1_000)? is .Some(msg) {
-    // msg.subject, msg.text()?, msg.header("X-Id")
+    let answer = conn.request("svc.price", "apple", std.time.seconds(2))?
+    answer.text() ?? ""
 }
 
-let answer = client.request("svc.price", "apple", 2_000)?
+let config = nats.Config.from_url("nats://user:password@127.0.0.1:4222")?
+let result: Result<str, nats.Error> = nats.connect(config) { conn => try work(conn) }?
 ```
+
+The connection lives as long as the `connect` block. A background task sends, receives and answers
+the server's keep-alive PINGs; when the block ends it sends what is still queued and disconnects.
+The program must provide tasks, for example `provide { std.tasks.PoolTasks } { ... }`; see
+[examples/hello.blood](examples/hello.blood).
 
 | Call | Does |
 |---|---|
-| `Client.connect`, `Client.connect_url` | Connects with a `Config` or a URL. A lone `token@` in the URL is a token. |
-| `publish`, `publish_with_headers` | Sends a message. |
-| `subscribe`, `queue_subscribe` | Starts a subscription, optionally in a queue group. |
-| `next(sub, ms)` | Waits for a message. `0` only checks; `nats.FOREVER` never times out. |
-| `request`, `respond` | Sends a request and waits for one reply; answers a request. |
-| `flush` | Waits until the server has processed everything sent so far. |
-| `unsubscribe`, `dropped`, `is_closed`, `server_info`, `close` | Housekeeping. |
+| `conn.publish`, `conn.respond` | Queues a message; answers a request. `PublishOptions` adds headers and a reply subject. |
+| `conn.subscribe`, `conn.unsubscribe` | `SubscribeOptions` sets a queue group, a message limit and how much to keep unread. |
+| `sub.next`, `sub.next_timeout`, `sub.try_next` | Waits; waits up to a limit; only checks. `next` returns `.None` once the subscription has ended. |
+| `conn.request` | Sends a request and waits for one reply. |
+| `conn.flush`, `conn.rtt` | Waits until the server has processed everything queued so far; times a round trip. |
+| `conn.drain` | Ends all subscriptions without losing messages already sent to them. |
+| `conn.next_event`, `conn.try_next_event` | Server errors, slow subscriptions and server shutdown notices. |
+| `conn.stats`, `conn.server_info`, `conn.is_open`, `sub.len`, `sub.dropped` | Looking at the state. |
 
 ## Know before using it
 
-- **Nothing runs in the background.** The client answers the server's keep-alive PINGs only while
-  `next`, `flush` or `request` is running. If you call none of them for several minutes, the server
-  drops the connection. A program that only publishes should call `flush` now and then.
-- **Permission errors arrive late.** The server reports a refused publish or subscribe afterwards, so
-  it fails a later call with `Error.Server`. The connection stays open.
+- **The block returns a `Result`.** Blood 0.0.25 can't forward a failure out of a block that runs
+  tasks, so use `try` inside and `?` on the result, as above.
+- **`publish` only queues.** Call `flush` to know the server has the message. If 8 MiB is waiting to
+  be sent, `publish` waits for room.
+- **Refused publishes and subscribes are events.** The server reports them later, as
+  `Event.ServerError`, and the connection stays open.
 - **Slow readers lose messages.** Each subscription keeps up to 65,536 unread messages or 64 MiB,
-  then drops new ones. `dropped(sub)` counts them; the limits are in `Config`.
-- **One client per task.** A client can't be used by two tasks at once.
+  then drops new ones, counts them in `sub.dropped()` and sends `Event.SlowConsumer`.
+- **No reconnecting yet.** When the connection is lost, subscriptions end and calls fail with the
+  reason.
 
-Not supported: TLS, NKEY/JWT credentials, reconnecting, clusters (only the given server is tried)
+Not supported: TLS, NKEY/JWT credentials, clusters (only the given server is tried)
 and JetStream. Passwords and tokens are sent unencrypted, so use it only on a network you trust.
 
 ## Develop
 
 ```sh
-blood test                                   # in memory, no server needed
+blood test                                   # no NATS server needed
 blood check && blood lint
 blood run examples.hello.main -- nats://127.0.0.1:4222
 ```

@@ -7,14 +7,14 @@ pub enum Error {
     Config(str),
     /// The socket or DNS lookup failed. The connection is closed.
     Io(str),
-    /// The deadline passed. Only a timed-out write closes the connection.
+    /// The deadline passed. The connection stays open.
     Timeout(str),
     /// The server sent something that isn't valid NATS. The connection is closed.
     Protocol(str),
     /// The server refused the credentials.
     Auth(str),
-    /// The server sent `-ERR`. Permission errors arrive later than the call that caused them and
-    /// leave the connection open; see [[Client.is_closed]].
+    /// The server sent `-ERR` and ended the connection. Errors that don't end it, such as a refused
+    /// publish, arrive as [[Event.ServerError]].
     Server(str),
     /// A subject, queue name or header that would be unsafe or invalid on the wire.
     Invalid(str),
@@ -22,10 +22,12 @@ pub enum Error {
     PayloadTooLarge { size: u64, max: u64 },
     /// Nothing is subscribed to the requested subject.
     NoResponders,
-    /// The subscription was removed or belongs to another client.
-    UnknownSubscription,
+    /// The subscription has ended and has no messages left.
+    SubscriptionEnded,
+    /// The server stopped answering PINGs.
+    Stale,
     /// The server needs a feature this client lacks, such as TLS.
     Unsupported(str),
-    /// The connection was closed by an earlier failure.
+    /// The connection has shut down.
     Closed,
 }
