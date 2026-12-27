@@ -12,6 +12,7 @@ cat >"$D/users.conf" <<X
 jetstream {}
 accounts { A { jetstream: enabled, users: [ {user: admin, password: pw},
   {user: some, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.PURGE.>", "\$O.blood_f.M.YQ==", "\$O.blood_f.M.Yw=="]}}},
+  {user: few, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.INFO.BLOOD_F_ORD", "\$O.blood_g.M.eA=="]}}},
   {user: blind, password: pw, permissions: {publish: {deny: ["\$JS.API.DIRECT.GET.>", "\$JS.API.STREAM.MSG.GET.>"]}}},
   {user: direct, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.MSG.GET.>"]}}} ] } }
 X
@@ -37,6 +38,7 @@ tricked(){ (run "$1" "$D/j" $U "$1") & for _ in $(seq 50); do grep -q ready "$D/
 login(){ (run cluster "$D/r" nats://user:pw@127.0.0.1:14311 8) & sleep 2; docker stop -t 1 $P-1 >/dev/null; wait; }
 for c in ordered-new max-bytes refuse ping-zero; do run $c "$D/f" $U $c & done
 run sub-limit "$D/f" nats://127.0.0.1:14301 sub-limit nats://127.0.0.1:14300 &
+run denied "$D/f" nats://few:pw@127.0.0.1:14302 denied nats://admin:pw@127.0.0.1:14302 &
 run rename "$D/f" nats://some:pw@127.0.0.1:14302 rename nats://admin:pw@127.0.0.1:14302 &
 run big "$D/j" ws://127.0.0.1:14303 big &
 run no-lookup "$D/j" nats://blind:pw@127.0.0.1:14302 no-lookup &

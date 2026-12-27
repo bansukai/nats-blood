@@ -155,10 +155,12 @@ priv fn open_frames(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
         let have = w.raw_in.len() - at
         if w.rest > 0 {
             let n = std.num.min<u64>(have, w.rest)
-            into.push_bytes(w.raw_in.view_of()[at..at + n])
+            // Compressed data waits for the end of the message.
+            if w.squeezed { w.parts.push_bytes(w.raw_in.view_of()[at..at + n]) } else { into.push_bytes(w.raw_in.view_of()[at..at + n]) }
             at += n
             w.rest -= n
             if w.rest > 0 { break }
+            if w.squeezed && !w.in_message { inflate_parts(mut w, mut into)? }
             continue
         }
         if have < 2 { break }
@@ -179,26 +181,19 @@ priv fn open_frames(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
             head = 2 + wide
         }
         let kind = b0 & 0x0f
-        let squeezed = if kind == CONTINUED { w.squeezed } else { b0 & 0x40 != 0 }
-        if kind < CLOSE && !squeezed {
+        if kind < CLOSE {
             begin_data(mut w, b0)?
+            if w.squeezed && (n > w.limit || w.parts.len() + n > w.limit) { fail .Protocol("WebSocket message is too large") }
             w.rest = n
             at += head
+            if n == 0 && w.squeezed && !w.in_message { inflate_parts(mut w, mut into)? }
             continue
         }
-        if kind >= CLOSE && n > 125 { fail .Protocol("invalid WebSocket control frame") }
-        if n > w.limit { fail .Protocol("WebSocket message is too large") }
+        if n > 125 { fail .Protocol("invalid WebSocket control frame") }
         if have < head + n { break }
         let payload = w.raw_in.view_of()[at + head..at + head + n].to_vec()
         at += head + n
-        if kind >= CLOSE {
-            take_control(mut w, b0, payload)?
-        } else {
-            begin_data(mut w, b0)?
-            if w.parts.len() + n > w.limit { fail .Protocol("WebSocket message is too large") }
-            w.parts.push_bytes(payload)
-            if !w.in_message { inflate_parts(mut w, mut into)? }
-        }
+        take_control(mut w, b0, payload)?
     }
     w.raw_in.consume(at)
 }
@@ -233,13 +228,17 @@ priv fn begin_data(mut w: Web, b0: u8) fails { Error } {
     w.in_message = b0 & 0x80 == 0
 }
 
+priv fn drop_bytes(move _b: std.bytes.Bytes) {}
+
 priv fn inflate_parts(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
     // What the sender left out, and an empty final block so that decompression ends.
     w.parts.push_bytes([0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff])
+    // Each copy is given back as soon as it is not needed, as they can be large.
+    let packed = std.mem.replace(mut w.parts, std.bytes.Bytes.new())
     let options = std.compress.deflate.Options { max_out: w.limit }
-    let got = std.compress.deflate.inflate_consumed(w.parts, options, std.compress.deflate.WINDOW) catch {
+    let got = std.compress.deflate.inflate_consumed(packed, options, std.compress.deflate.WINDOW) catch {
         _ => fail Error.Protocol("invalid WebSocket compression")
     }
-    into.push_bytes(got.bytes)
-    w.parts.clear()
+    drop_bytes(move packed)
+    if into.is_empty() { into = std.bytes.Bytes.from_vec(move got.bytes) } else { into.push_bytes(got.bytes) }
 }

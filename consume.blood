@@ -388,11 +388,12 @@ priv fn read_next(js: JetStream, mut r: Reader, deadline: u64) -> Option<Msg> ne
         if js.conn.status() == .Connected { pull_more(js, mut r)? }
         let until = std.num.min<u64>(deadline, std.sys.Clock.now() + RECONNECT_CHECK_NS)
         let .Some(msg) = wait_msg(js, r.sub, until)? else {
-            if expired(deadline) { fail .Timeout("no message in time") }
+            // First, or somebody who only ever waits for a moment would not notice the silence.
             if r.wanted > 0 && expired(r.quiet_until) && js.conn.status() == .Connected {
                 if r.strict { fail .NoHeartbeat }
                 forget_pulls(mut r)
             }
+            if expired(deadline) { fail .Timeout("no message in time") }
             continue
         }
         r.quiet_until = deadline_after(std.time.Duration { ns: heartbeat_of(r).ns * 2 })
@@ -578,7 +579,7 @@ priv fn restart(mut o: Ordered, timeout: std.time.Duration) -> u64 fails { Error
     let js = JetStream { conn: o.js.conn, prefix: o.js.prefix.clone(), timeout }
     let info = js.create_consumer(o.stream, config)?
     // Without the right to ask, there is no way to know whether the stream is still the same.
-    let stream: Option<StreamInfo> = if o.consumer_made is .Some(_) { (try js.stream_info(o.stream)).ok() } else { .None }
+    let stream: Option<StreamInfo> = if o.consumer_made is .Some(_) { (try current_stream(js, o.stream)).ok() } else { .None }
     if stream is .Some(s) && is_new_stream(mut o, s) {
         // Positions may mean other messages now, but time goes on.
         let policy = o.options.deliver
@@ -603,14 +604,33 @@ priv fn restart(mut o: Ordered, timeout: std.time.Duration) -> u64 fails { Error
     info.pending
 }
 
-/// Whether the stream was deleted and made again since the last consumer was made.
+/// Like [[JetStream.stream_info]], but fails at once without the right to ask.
+priv fn current_stream(js: JetStream, name: str) -> StreamInfo fails { Error } {
+    let subject = "${js.prefix}.STREAM.INFO.$name"
+    forget_denied(js.conn, subject)
+    let (pending, left) = begin_request(js.conn, subject, "", [], nanos(js.timeout))?
+    if was_denied(js.conn, subject, left) {
+        js.conn.abandon_request(move pending)
+        fail .NoResponders
+    }
+    let root = parse_json(finish_within(js.conn, move pending, left)?.payload)?
+    check_api_error(root.root())?
+    read_stream_info(root.root())?
+}
+
+/// Whether the stream was made again or emptied since the last consumer was made.
 priv fn is_new_stream(mut o: Ordered, info: StreamInfo) -> bool {
     let .Some(made) = info.created else { return false }
+    // A stream in memory can lose everything and still be as old as before.
+    let seen = if o.stream_seq > 0 { o.stream_seq } else { std.u64.saturating_sub(o.origin ?? 0, 1) }
+    if info.state.last_seq < seen {
+        o.stream_made = .Some(made)
+        return true
+    }
     let known = std.mem.replace(mut o.stream_made, .Some(made))
     if known is .Some(before) { return made.ns != before.ns }
     // Clocks in a cluster differ a little, but going on by time also works if this is wrong.
-    let later = if o.consumer_made is .Some(c) { made.ns > c.ns } else { false }
-    later || info.state.last_seq < o.stream_seq
+    if o.consumer_made is .Some(c) { made.ns > c.ns } else { false }
 }
 
 /// Messages that matched when reading began. Useful to know when existing ones have been read.

@@ -137,6 +137,35 @@ priv fn text_of(got: Result<Vec<u8>, nats.Error>) -> str {
     }
 }
 
+/// `c` may neither ask about one stream nor write the description of an object called `x`.
+priv fn denied(c: nats.Conn, admin: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let ajs = admin.jetstream()
+    let _ = ajs.create_stream(nats.StreamConfig { name: "BLOOD_F_ORD", subjects: ["blood_f_ord"], storage: .Memory })?
+    let js = c.jetstream(nats.JetStreamOptions { timeout: std.time.seconds(2) })
+    let o = js.ordered("BLOOD_F_ORD")?
+    let slowest: u64 = 0
+    let read: Result<(), nats.Error> = try {
+        for i in 0..3 {
+            if i > 0 { c.reconnect() }
+            std.sys.Clock.sleep(ms(300))
+            let _ = ajs.publish("blood_f_ord", "x")?
+            let start = std.sys.Clock.now()
+            let _ = o.next()?
+            slowest = std.num.max<u64>(slowest, (std.sys.Clock.now() - start) / 1_000_000)
+        }
+    }
+    o.stop()
+    ajs.delete_stream("BLOOD_F_ORD")?
+    read?
+    let full = ajs.create_object_store(nats.ObjectStoreConfig { bucket: "blood_g" })?
+    let _ = full.put("a", Vec.filled<u8>(300_000, 'x'))?
+    let limited = js.object_store("blood_g")?
+    let renamed = (try limited.update_meta("a", nats.ObjectMeta { name: "x" })) is .Ok(_)
+    let bytes = full.status()?.bytes
+    ajs.delete_object_store("blood_g")?
+    verdict(slowest > 1_000 || renamed || bytes > 400_000, "without some rights: slowest message after a reconnect took $slowest ms; $bytes bytes after a refused rename of 300000")
+}
+
 // Nonstop publishing
 
 /// How late messages from another connection arrive while this one is flooded.
@@ -294,6 +323,7 @@ priv fn run(a: nats.Conn, b: nats.Conn, check: str) needs { std.tasks.Tasks, std
         "starve-64k" => starve(a, b, 65_536)?,
         "endpoints" => endpoints(a, b)?,
         "rename" => rename(a, b)?,
+        "denied" => denied(a, b)?,
         "ask-busy" => ask_busy(a)?,
         "drain-full" => drain_full(a, b)?,
         _ => fail .Invalid("unknown check"),

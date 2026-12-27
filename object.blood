@@ -398,6 +398,7 @@ priv fn check_free(found: Option<ObjectInfo>, id: str) fails { Error } {
 priv fn copy_object(s: ObjectStore, old: ObjectInfo, meta: ObjectMeta) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
     let made = with_meta(old, meta)
     made.id = unique_name(s.js)
+    made.meta.chunk_size = sane_chunk_size(s.js, old.meta.chunk_size)
     if old.chunks == 0 {
         change(s.js) { => try {
             let found = find_object(s.js, s.bucket, meta.name)?
@@ -417,6 +418,14 @@ priv fn copy_object(s: ObjectStore, old: ObjectInfo, meta: ObjectMeta) -> Object
         fail err.clone()
     }
     finish_upload(move u, false)?
+}
+
+/// The size to copy with. Whoever wrote the description chose the old one, which may be too large to
+/// send or to hold in memory, or make a message of every byte.
+priv fn sane_chunk_size(js: JetStream, size: u64) -> u64 {
+    let most = js.conn.state.with { mut st => st.info.max_payload }
+    let wanted: u64 = if size < 1_024 || size > most { 131_072 } else { size }
+    if most > 0 { std.num.min<u64>(wanted, most) } else { wanted }
 }
 
 /// Takes a copy away again, unless somebody changed it by now. Its data only goes if the description
@@ -544,6 +553,7 @@ priv fn finish_upload(move u: Upload, replace: bool) -> ObjectInfo needs { std.s
         }
         if !replace { check_free(found, u.info.id)? }
         old = move found
+        forget_denied(u.js.conn, meta_subject(u.info.bucket, u.info.meta.name))
         seq = save_object(u.js, u.info, seq_of(old))?
     } }
     if saved is .Err(err) {
@@ -553,6 +563,10 @@ priv fn finish_upload(move u: Upload, replace: bool) -> ObjectInfo needs { std.s
         }
         // It may have been stored, or may be yet. Then the data has to stay.
         if !is_stored(u) {
+            if was_denied(u.js.conn, meta_subject(u.info.bucket, u.info.meta.name), nanos(u.js.timeout)) {
+                u.abort()
+                fail err.clone()
+            }
             let Upload { js, pending, .. } = move u
             js.abandon_publishes(move pending)
             fail err.clone()

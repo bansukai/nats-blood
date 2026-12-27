@@ -126,6 +126,9 @@ priv fn go_offline(mut io: Io, c: Conn, reason: Error) {
         keep_publishes(io.out, io.sent, mut keep)
         keep_publishes(st.tx, 0, mut keep)
         st.tx = move keep
+        st.asked = 0
+        st.told = st.tx.len()
+        st.denied.clear()
         st.online = false
         st.pings = 0
         st.pongs = 0
@@ -329,7 +332,11 @@ priv fn send_queued(mut io: Io, mut w: Wire, c: Conn) -> bool needs { std.sys.Ne
         if io.sent == io.out.len() {
             io.out.clear()
             io.sent = 0
-            c.state.with { mut st => std.mem.swap(mut st.tx, mut io.out) }
+            c.state.with { mut st => {
+                std.mem.swap(mut st.tx, mut io.out)
+                st.asked = 0
+                st.told = 0
+            } }
             if io.out.is_empty() { return wire_flush(mut w)? }
             let _ = c.room.try_send(())
         }
@@ -399,6 +406,11 @@ priv fn handle(mut st: State, events: std.sync.Channel<Event>, move frame: Frame
         .Err(text) => {
             // The server keeps the connection open only for these.
             if text.starts_with("Permissions Violation") || text.starts_with("Invalid Subject") || text.starts_with("Invalid Publish Subject") || mentions(text, "maximum subscriptions exceeded") {
+                if denied_subject(text) is .Some(subject) && !st.denied.contains(subject) {
+                    // Only the newest matter.
+                    if st.denied.len() >= 64 { st.denied.clear() }
+                    st.denied.push(subject)
+                }
                 let _ = events.try_send(.ServerError(text))
             } else {
                 return .Some(server_error(text))
@@ -406,6 +418,14 @@ priv fn handle(mut st: State, events: std.sync.Channel<Event>, move frame: Frame
         }
     }
     .None
+}
+
+/// The subject in an error message about publishing without permission.
+priv fn denied_subject(text: str) -> Option<str> {
+    let start = "Permissions Violation for Publish to \""
+    if !text.starts_with(start) { return .None }
+    let end = text.find_from("\"", start.len()) ?? return .None
+    .Some(text[start.len()..end].clone())
 }
 
 priv fn pong(mut st: State) {

@@ -64,7 +64,8 @@ pub struct Config {
     /// TLS after the greeting, that needs NATS 2.12 or newer.
     pub discover_servers: bool = true,
     /// Limit for queued data, where one message always fits. Publishing and requests wait for room
-    /// while connected and fail while not.
+    /// while connected and fail while not. An eighth of it is kept on top for each of the two, so that
+    /// neither can keep the other waiting.
     pub max_queued_bytes: u64 = 8_388_608,
 }
 
@@ -97,7 +98,7 @@ pub struct WebConfig {
     /// Compress messages if the server agrees. Saves traffic but costs time.
     pub compression: bool = false,
     /// Longest compressed message to accept, in bytes after decompression. Any server can make us
-    /// use about twice that much memory. A server puts everything that waits for us into one
+    /// use about three times that much memory. A server puts everything that waits for us into one
     /// message, so this has to be more than its `max_pending`, which is 64 MiB by default.
     pub max_compressed: u64 = MAX_COMPRESSED,
     /// Path for all servers, including discovered ones; replaces the one in the URL.
