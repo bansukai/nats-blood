@@ -29,11 +29,13 @@ pub struct Msg {
     priv sid: u64,
     /// Bytes of headers and payload as they were sent.
     priv size: u64 = 0,
+    /// The server's pin for a priority group; see [[last_pin]].
+    priv pin: str = "",
 }
 
 /// What a message counts towards the limit for unread bytes. A header takes more memory than its
 /// text, which can be as short as `a:`.
-priv fn weight_of(m: Msg) -> u64 { m.size + m.headers.len() * 64 }
+priv fn weight_of(m: Msg) -> u64 { m.size + m.subject.len() + m.reply.len() + m.headers.len() * 64 }
 
 /// The payload as text.
 pub fn Msg.text(m: Msg) -> str fails { std.Malformed } { std.bytes.to_str(m.payload)? }
@@ -301,10 +303,10 @@ priv fn has_status(text: str) -> bool {
 /// send these bytes, so whatever is wrong with them is skipped or replaced, never an error.
 priv fn parse_headers(block: [u8]) -> (u64, str, Vec<Header>) {
     let text = std.text.from_utf8_lossy(block)
-    if !text.starts_with(HEADER_VERSION) { return (0, "", []) }
     let lines = text.split("\r\n")
     let status: u64 = 0
-    let first = lines[0][HEADER_VERSION.len()..].trim()
+    // Without the version this has no status, but the server may have added headers of its own.
+    let first: str = if text.starts_with(HEADER_VERSION) { lines[0][HEADER_VERSION.len()..].trim() } else { "" }
     let description: str = ""
     if has_status(first) {
         status = std.num.parse_u64(first[0..3]) ?? 0
@@ -317,6 +319,26 @@ priv fn parse_headers(block: [u8]) -> (u64, str, Vec<Header>) {
         headers.push(Header { name: lines[i][0..colon].clone(), value: lines[i][colon + 1..].trim() })
     }
     (status, description, headers)
+}
+
+priv const PIN_HEADER: str = "Nats-Pin-Id: "
+
+/// The pin at the end of a header block, or nothing. The server adds it after whatever a publisher
+/// sent, but goes on in the middle of a line if that has no end, even the first. Publishers can make
+/// one up where the server adds none, so only what looks like a pin counts.
+priv fn last_pin(block: [u8]) -> str {
+    let end = block.len()
+    while end > 0 && (block[end - 1] == '\r' || block[end - 1] == '\n') { end -= 1 }
+    let start = end
+    while start > 0 && block[start - 1] != '\n' { start -= 1 }
+    let parts = std.text.from_utf8_lossy(block[start..end]).split(PIN_HEADER)
+    let pin: str = if parts.len() > 1 { parts[parts.len() - 1].clone() } else { "" }
+    if pin.len() > 64 { return "" }
+    for i in 0..pin.len() {
+        let b = pin.byte(i)
+        if b <= ' ' || b >= 0x7f || b == '"' || b == '\\' { return "" }
+    }
+    pin
 }
 
 /// Parses `MSG subject sid [reply] size` and `HMSG subject sid [reply] head_size size`, whose
@@ -336,11 +358,13 @@ priv fn parse_message(buf: [u8], line: [u8], w: Vec<(u64, u64)>, body: u64, has_
     let status: u64 = 0
     let description: str = ""
     let headers: Vec<Header> = []
+    let pin: str = ""
     if has_headers {
         let (code, text, parsed) = parse_headers(buf[body..body + head])
         status = code
         description = text
         headers = parsed
+        pin = last_pin(buf[body..body + head])
     }
     let msg = Msg {
         // Other clients may use subjects that aren't UTF-8.
@@ -352,6 +376,7 @@ priv fn parse_message(buf: [u8], line: [u8], w: Vec<(u64, u64)>, body: u64, has_
         payload: buf[body + head..end].to_vec(),
         sid: number_of(line[w[2].0..w[2].1])?,
         size,
+        pin,
     }
     .Some((.Message(move msg), end + 2))
 }

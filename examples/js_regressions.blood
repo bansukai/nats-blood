@@ -32,10 +32,10 @@ priv fn keys(js: nats.JetStream, config: nats.KeyValueConfig) -> nats.KeyValue f
     js.create_key_value(config)?
 }
 
-/// How many pieces of object data there are, without the notes about renaming.
+/// How many pieces of object data there are.
 priv fn pieces(js: nats.JetStream, bucket: str) -> u64 fails { nats.Error } {
     let n: u64 = 0
-    js.stream_info("OBJ_$bucket", nats.StreamInfoOptions { subjects: "$$O.$bucket.C.*" })?.state.subjects.for_each { _, count => n += count }
+    js.stream_info("OBJ_$bucket", nats.StreamInfoOptions { subjects: "$$O.$bucket.C.>" })?.state.subjects.for_each { _, count => n += count }
     n
 }
 
@@ -140,7 +140,7 @@ priv fn mixed(js: nats.JetStream, three: bool) needs { std.sys.Stdio, std.sys.Cl
             if (try s.delete(i)) is .Err(err) && !err.is_not_found() { fault = "$err" }
             if (try s.get(name)) is .Err(err) && !err.is_not_found() && !(err is .Invalid(_)) { fault = "'$name' after deleting '$i': $err" }
         }
-        if js.stream_info("OBJ_$bucket", nats.StreamInfoOptions { subjects: "$$O.$bucket.C.>" })?.state.subjects.len() > 0 { fault = "data left after deleting everything" }
+        if pieces(js, bucket)? > 0 { fault = "data left after deleting everything" }
         if fault.len() > 0 {
             let what = "${if three { "$x+$y+$z" } else { "$x+$y" }}: $fault"
             let n = faults.lookup(what) ?? 0
@@ -187,9 +187,9 @@ priv fn impostor(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fail
 priv fn full_bucket(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
     let out: str = ""
     let broken = false
-    for limit in 6..15 {
+    for limit in 6..21 {
         if (try js.delete_object_store("blood_r_full")) is .Err(err) { if !err.is_not_found() { fail err.clone() } }
-        let s = js.create_object_store(nats.ObjectStoreConfig { bucket: "blood_r_full", max_bytes: (limit * 100).to_i64() })?
+        let s = js.create_object_store(nats.ObjectStoreConfig { bucket: "blood_r_full", max_bytes: (limit * 100).to_i64(), storage: .Memory })?
         if (try s.put("a", "data")) is .Err(_) { continue }
         let moved = try s.update_meta("a", nats.ObjectMeta { name: "b" })
         let names = std.text.join([i.meta.name.clone() for i in s.list()?], " ")
@@ -198,7 +198,62 @@ priv fn full_bucket(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } f
         out.push(" $names")
     }
     js.delete_object_store("blood_r_full")?
-    verdict(broken || !out.contains("a") || !out.contains("b"), "renamed 'a' to 'b' in buckets of 600 to 1400 bytes, names afterwards:$out")
+    verdict(broken || !out.contains("a") || !out.contains("b"), "renamed 'a' to 'b' in buckets of 600 to 2000 bytes, names afterwards:$out")
+}
+
+/// Renaming again and again, to very long names, and things that share nothing afterwards.
+priv fn renames(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let s = objects(js, "blood_r_names")?
+    let long = std.bytes.to_str(Vec.filled<u8>(2_500, 'n')) ?? ""
+    let data = Vec.filled<u8>(300_000, 'x')
+    let first = s.start_put(nats.ObjectMeta { name: "n0", chunk_size: 100_000 })?
+    let wrote = try first.write(data)
+    let stored = first.finish()?
+    wrote?
+    for i in 0..110 { s.update_meta("n$i", nats.ObjectMeta { name: "n${i + 1}" })? }
+    s.update_meta("n110", nats.ObjectMeta { name: long.clone(), description: "d" })?
+    let info = s.info(long)?
+    let same = s.get(long)? == data && info.digest == stored.digest && info.chunks == 3 && info.meta.description == "d" && info.id != stored.id
+    // A link has no data, and an object must not push another one away.
+    let _ = s.add_link("link", info)?
+    s.update_meta("link", nats.ObjectMeta { name: "link2" })?
+    let _ = s.put("other", "other")?
+    let taken = try s.update_meta("other", nats.ObjectMeta { name: "link2" })
+    let linked = s.get("link2")? == data && taken is .Err(.Invalid(_)) && text_of(try s.get("other")) == "other"
+    let one = pieces(js, "blood_r_names")?
+    // Deleting twice stores twice: only that shows whether the object is still as we saw it.
+    s.delete(long)?
+    let before = s.status()?.stream.state.last_seq
+    s.delete(long)?
+    let checked = s.status()?.stream.state.last_seq > before
+    s.delete("other")?
+    let left = pieces(js, "blood_r_names")?
+    js.delete_object_store("blood_r_names")?
+    verdict(!same || !linked || one != 4 || !checked || left > 0, "renamed 111 times: ${if same { "intact" } else { "damaged" }}, link and taken name ${if linked { "fine" } else { "wrong" }}, $one pieces of data, $left after deleting, second time checked: $checked")
+}
+
+/// Tasks that share a reader must not take each other's signs of life for silence.
+priv fn push_shared(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { nats.Error } {
+    stream(js, "BLOOD_R10")?
+    let _ = js.create_consumer("BLOOD_R10", nats.ConsumerConfig { name: "c", deliver_subject: "blood_r10_out", idle_heartbeat: secs(1) })?
+    let p = js.push("BLOOD_R10", "c")?
+    let quiet: u64 = 0
+    let end = std.sys.Clock.now() + 7_000_000_000
+    scope {
+        let tasks = [fork {
+            let n: u64 = 0
+            while std.sys.Clock.now() < end { if (try p.next_timeout(secs(3))) is .Err(.NoHeartbeat) { n += 1 } }
+            n
+        } for _ in 0..3]
+        for t in move tasks { quiet += t.join_ok() }
+    }
+    // Real silence still has to be noticed.
+    let removed = try js.delete_consumer("BLOOD_R10", "c")
+    let noticed = (try p.next_timeout(secs(5))) is .Err(.NoHeartbeat)
+    p.stop()
+    removed?
+    js.delete_stream("BLOOD_R10")?
+    verdict(quiet > 0 || !noticed, "three tasks with one push reader: NoHeartbeat $quiet times while alive, noticed the end: $noticed")
 }
 
 /// Many tasks replace one object.
@@ -397,7 +452,8 @@ priv fn forged_pin(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fa
             let headers: Vec<nats.Header> = if i % 2 == 0 { [nats.Header { name: "Nats-Pin-Id", value: "forged" }] } else { [] }
             let _ = js.publish("BLOOD_R5.a", "x", nats.StoreOptions { headers })?
         }
-        let config = nats.ConsumerConfig { name: "c" }
+        // NATS 2.11 sometimes also serves a request that it refuses. What nobody took comes again soon.
+        let config = nats.ConsumerConfig { name: "c", ack_wait: secs(1) }
         let priority = nats.PriorityOptions {}
         if policy != "none" {
             config.priority = if policy == "pinned" { nats.PriorityPolicy.PinnedClient } else { nats.PriorityPolicy.Overflow }
@@ -505,9 +561,13 @@ priv fn forged_flow(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails {
     stream(js, "BLOOD_R9")?
     stream(js, "BLOOD_R_PRECIOUS")?
     let _ = js.create_consumer("BLOOD_R9", nats.ConsumerConfig { name: "c", deliver_subject: "blood_r9_out", flow_control: true, idle_heartbeat: secs(1) })?
+    let spy = c.subscribe("blood_r9_out")?
+    defer c.unsubscribe(move spy)
     let p = js.push("BLOOD_R9", "c")?
     say("ready")
     if (try p.next_timeout(secs(4))) is .Ok(_) { say("got a message") }
+    let came = false
+    while spy.try_next() is .Some(m) { if (m.header("Nats-Consumer-Stalled") ?? "").contains("DELETE") { came = true } }
     let there = try js.stream_info("BLOOD_R_PRECIOUS")
     // The real thing has to work: without answers the server stops after some of these.
     let data = Vec.filled<u8>(10_000, 'x')
@@ -522,7 +582,7 @@ priv fn forged_flow(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails {
     p.stop()
     js.delete_stream("BLOOD_R9")?
     if there is .Ok(_) { js.delete_stream("BLOOD_R_PRECIOUS")? }
-    verdict(there is .Err(_) || done is .Err(_), "forged flow control: the other stream is ${if there is .Ok(_) { "still there" } else { "gone" }}; then read $got of 3000 with real flow control")
+    verdict(!came || there is .Err(_) || done is .Err(_), "forged flow control (arrived: $came): the other stream is ${if there is .Ok(_) { "still there" } else { "gone" }}; then read $got of 3000 with real flow control")
 }
 
 /// The script stores the deletion of a key named `>`.
@@ -542,7 +602,7 @@ priv fn wild_key(js: nats.JetStream) needs { std.sys.Stdio, std.sys.Clock } fail
     let left = kv.keys()?
     let values = kv.status()?.values
     js.delete_key_value("blood_r_any")?
-    verdict(left != ["a.b"] || (stored && values != 2), "purged deleted keys, one of them named '>' (stored: $stored): left $left")
+    verdict(!stored || left != ["a.b"] || values != 2, "purged deleted keys, one of them named '>' (stored: $stored): left $left")
 }
 
 /// A bucket that is deleted and made again under a watcher.
@@ -693,6 +753,8 @@ priv fn run(c: nats.Conn, check: str) needs { std.tasks.Tasks, std.sys.Stdio, st
         "forged-flow" => forged_flow(c)?,
         "wild-key" => wild_key(js)?,
         "renamed" => renamed(js)?,
+        "renames" => renames(js)?,
+        "push-shared" => push_shared(js)?,
         "overlap" => overlap(js)?,
         "no-direct" => no_direct(js)?,
         "copied" => copied(js)?,

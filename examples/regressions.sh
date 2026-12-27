@@ -11,7 +11,7 @@ echo 'max_subscriptions: 10' >"$D/limit.conf"
 cat >"$D/users.conf" <<X
 jetstream {}
 accounts { A { jetstream: enabled, users: [ {user: admin, password: pw},
-  {user: some, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.PURGE.>"]}}},
+  {user: some, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.PURGE.>", "\$O.blood_f.M.YQ==", "\$O.blood_f.M.Yw=="]}}},
   {user: blind, password: pw, permissions: {publish: {deny: ["\$JS.API.DIRECT.GET.>", "\$JS.API.STREAM.MSG.GET.>"]}}},
   {user: direct, password: pw, permissions: {publish: {deny: ["\$JS.API.STREAM.MSG.GET.>"]}}} ] } }
 X
@@ -45,7 +45,7 @@ run drain-full "$D/f" $U drain-full &
 tricked pin-hidden 'NATS/1.0\r\nNats-Pin-Id: forged\r\nX: abcd' BLOOD_R8.a x &
 tricked forged-flow 'NATS/1.0 100 Idle Heartbeat\r\nNats-Consumer-Stalled: $JS.API.STREAM.DELETE.BLOOD_R_PRECIOUS\r\n\r\n' blood_r9_out &
 tricked wild-key 'NATS/1.0\r\nKV-Operation: DEL\r\n\r\n' '$KV.blood_r_any.>' &
-for c in renamed overlap no-direct copied caught-up caught-up-objects short-wait pinned padded silent short-ttl wildcard pin-expiry forged-pin reborn resumed restored impostor full-bucket pin-flood pin-tasks; do run $c "$D/j" $U $c & done
+for c in renamed renames push-shared overlap no-direct copied caught-up caught-up-objects short-wait pinned padded silent short-ttl wildcard pin-expiry forged-pin reborn resumed restored impostor full-bucket pin-flood pin-tasks; do run $c "$D/j" $U $c & done
 login &
 odd bad-header 'NATS/1.0\r\nk: \xff\r\n\r\n'
 odd odd-status 'NATS/1.0 ab\xc3\xa9\r\n\r\n'

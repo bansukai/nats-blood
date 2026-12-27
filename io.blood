@@ -457,9 +457,10 @@ priv fn answer_request(mut st: State, move msg: Msg) {
     }
 }
 
-/// Queues a message unless the subscription is full.
+/// Queues a message unless the subscription is full. A single one always fits.
 priv fn send_to(route: Route, size: u64, move msg: Msg) -> bool {
-    let fits = route.meter.with { m => m.pending_bytes.fetch_add(size, .Relaxed) + size <= route.max_pending_bytes }
+    let before = route.meter.with { m => m.pending_bytes.fetch_add(size, .Relaxed) }
+    let fits = before == 0 || std.u64.saturating_add(before, size) <= route.max_pending_bytes
     if fits && route.sink.try_send(move msg).is_ok() { return true }
     route.meter.with { m => {
         let _ = m.pending_bytes.fetch_sub(size, .Relaxed)

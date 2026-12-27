@@ -54,8 +54,8 @@ pub struct SubscribeOptions {
     pub max_msgs: u64 = 0,
     /// Unread messages to keep; newer ones are dropped once it is full.
     pub max_pending_msgs: u64 = 65_536,
-    /// Unread bytes of payload and headers to keep, where each header counts 64 bytes extra; newer
-    /// messages are dropped once it is full.
+    /// Unread bytes to keep, with headers and subjects, where each header counts 64 bytes extra;
+    /// newer messages are dropped once it is full. A single message always fits.
     pub max_pending_bytes: u64 = 67_108_864,
 }
 
@@ -163,7 +163,7 @@ priv fn lost_reason(c: Conn) -> Error {
 /// without end if that is `NO_LIMIT`, and returns how much of that is left.
 ///
 /// Callers with a limit look for room more often. While any of them wait, the others only get as
-/// many bytes in as they do, but don't stand back for longer than `MOST_PAUSES`.
+/// many bytes in as they do, but don't stand back for longer than `MOST_PAUSES` once there is room.
 priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> from { write }) -> u64 fails { Error } {
     let hurrying = false
     defer {
@@ -176,9 +176,11 @@ priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> fro
     let left = limit
     let step: u64 = 1_000_000
     let pauses: u64 = 0
+    let stood_back = false
     loop {
         let queued: Result<bool, Error> = c.state.with { mut st => {
             let full = st.tx.len() >= c.max_queued && !st.tx.is_empty()
+            stood_back = !full
             if st.ended is .Some(err) {
                 .Err(err.clone())
             } else if st.stopping {
@@ -208,7 +210,7 @@ priv fn enqueue(c: Conn, limit: u64, write: (mut State) -> Result<(), Error> fro
         // Several publishers may be waiting for one signal, so look again soon in any case.
         // In a cancelled task the wait returns at once, so give up instead of spinning.
         if limit == NO_LIMIT {
-            if c.room.recv_timeout(PAUSE_NS) is .Err(_) { pauses += 1 }
+            if c.room.recv_timeout(PAUSE_NS) is .Err(_) && stood_back { pauses += 1 }
         } else {
             if left == 0 { fail .Timeout("too much is queued") }
             let wait = std.num.min<u64>(step, left)

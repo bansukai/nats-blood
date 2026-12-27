@@ -96,6 +96,10 @@ pub struct WebConfig {
     pub headers: Vec<Header> = [],
     /// Compress messages if the server agrees. Saves traffic but costs time.
     pub compression: bool = false,
+    /// Longest compressed message to accept, in bytes after decompression. Any server can make us
+    /// use about twice that much memory. A server puts everything that waits for us into one
+    /// message, so this has to be more than its `max_pending`, which is 64 MiB by default.
+    pub max_compressed: u64 = MAX_COMPRESSED,
     /// Path for all servers, including discovered ones; replaces the one in the URL.
     pub path: str = "",
 }

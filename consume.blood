@@ -55,20 +55,9 @@ priv fn read_note(m: Msg) -> Note {
     }
 }
 
-priv const PIN_HEADER: str = "Nats-Pin-Id"
-
-/// The pin that the server gave us with a message. It adds the header at the end, after any that
-/// the publisher made up. If those end in the middle of a line, it lands in the last of them.
+/// The pin that the server gave us with a message.
 priv fn pin_of(m: Msg, who: PriorityOptions) -> Option<str> {
-    if who.group.len() == 0 { return .None }
-    let pin: Option<str> = .None
-    for h in m.headers {
-        let start = std.u64.saturating_sub(h.name.len(), PIN_HEADER.len())
-        if std.bytes.eq_ignore_ascii_case(h.name, start, h.name.len(), PIN_HEADER) { pin = .Some(h.value.clone()) }
-        let parts = h.value.split("$PIN_HEADER: ")
-        if parts.len() > 1 { pin = .Some(parts[parts.len() - 1].clone()) }
-    }
-    pin
+    if who.group.len() > 0 && m.pin.len() > 0 { .Some(m.pin.clone()) } else { .None }
 }
 
 /// The pin that all tasks use for a place in a priority group, with the position of the message
@@ -794,7 +783,8 @@ priv fn pushed_until(p: Pushed, deadline: u64) -> Msg needs { std.sys.Clock } fa
     loop {
         let quiet_until = p.quiet_until.load(.Relaxed)
         let .Some(msg) = wait_msg(p.js, p.sub, std.num.min<u64>(deadline, quiet_until))? else {
-            if expired(quiet_until) {
+            // Other tasks with this reader may have got something meanwhile.
+            if expired(quiet_until) && expired(p.quiet_until.load(.Relaxed)) {
                 p.quiet_until.store(quiet_limit(p.heartbeat), .Relaxed)
                 fail .NoHeartbeat
             }

@@ -6,9 +6,8 @@ priv const WEB_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 priv const NO_TAKEOVER: str = "permessage-deflate; server_no_context_takeover; client_no_context_takeover"
 /// Longest answer to the upgrade request that we accept.
 priv const MAX_UPGRADE_ANSWER: u64 = 16_384
-/// Servers put everything that waits for us into one message, but only a compressed one has to be
-/// in memory as a whole.
-priv const MAX_SQUEEZED: u64 = 1_073_741_824
+/// Default of `WebConfig.max_compressed`.
+priv const MAX_COMPRESSED: u64 = 134_217_728
 /// Smaller pieces are not worth compressing.
 priv const MIN_SQUEEZE: u64 = 64
 
@@ -26,6 +25,8 @@ priv struct Web {
     raw_in: std.bytes.Bytes,
     raw_out: std.bytes.Bytes,
     compress: bool,
+    /// Longest compressed message, before and after decompression.
+    limit: u64,
     /// The compressed message being received.
     parts: std.bytes.Bytes,
     in_message: bool,
@@ -36,13 +37,14 @@ priv struct Web {
     close_received: bool,
 }
 
-priv fn new_web(seed: [u8; 32], compress: bool) -> Web {
+priv fn new_web(seed: [u8; 32], compress: bool, limit: u64 = MAX_COMPRESSED) -> Web {
     Web {
         seed,
         frames: 0,
         raw_in: std.bytes.Bytes.new(),
         raw_out: std.bytes.Bytes.new(),
         compress,
+        limit,
         parts: std.bytes.Bytes.new(),
         in_message: false,
         squeezed: false,
@@ -185,7 +187,7 @@ priv fn open_frames(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
             continue
         }
         if kind >= CLOSE && n > 125 { fail .Protocol("invalid WebSocket control frame") }
-        if n > MAX_SQUEEZED { fail .Protocol("WebSocket message is too large") }
+        if n > w.limit { fail .Protocol("WebSocket message is too large") }
         if have < head + n { break }
         let payload = w.raw_in.view_of()[at + head..at + head + n].to_vec()
         at += head + n
@@ -193,7 +195,7 @@ priv fn open_frames(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
             take_control(mut w, b0, payload)?
         } else {
             begin_data(mut w, b0)?
-            if w.parts.len() + n > MAX_SQUEEZED { fail .Protocol("WebSocket message is too large") }
+            if w.parts.len() + n > w.limit { fail .Protocol("WebSocket message is too large") }
             w.parts.push_bytes(payload)
             if !w.in_message { inflate_parts(mut w, mut into)? }
         }
@@ -234,7 +236,7 @@ priv fn begin_data(mut w: Web, b0: u8) fails { Error } {
 priv fn inflate_parts(mut w: Web, mut into: std.bytes.Bytes) fails { Error } {
     // What the sender left out, and an empty final block so that decompression ends.
     w.parts.push_bytes([0, 0, 0xff, 0xff, 1, 0, 0, 0xff, 0xff])
-    let options = std.compress.deflate.Options { max_out: MAX_SQUEEZED }
+    let options = std.compress.deflate.Options { max_out: w.limit }
     let got = std.compress.deflate.inflate_consumed(w.parts, options, std.compress.deflate.WINDOW) catch {
         _ => fail Error.Protocol("invalid WebSocket compression")
     }

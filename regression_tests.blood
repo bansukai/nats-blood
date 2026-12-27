@@ -299,17 +299,9 @@ test "messages are read past odd headers and subjects" {
     assert m.header("k") == .Some("v") && m.header("b") is .Some(_) && m.headers.len() == 2 && m.text()? == "x"
 }
 
-test "notes about renaming give the names back" {
+test "names of objects survive as subjects" {
     for name in ["plain", "é ?/>\n"] { assert name_in(meta_subject("b", name)) == .Some(name.clone()) }
     assert name_in("$$O.b.M.!") is .None && name_in("$$O.b.M.") is .None
-    let notes: Map<str, u64> = Map.new()
-    notes.insert("$$O.b.C.id.${encoded_name("a")}.${encoded_name("b")}", 2)
-    notes.insert("$$O.b.C.id.${encoded_name("b")}.${encoded_name("c.d")}", 1)
-    let names = noted_names(notes)
-    names.sort()
-    let wanted = [encoded_name("a"), encoded_name("b"), encoded_name("c.d")]
-    wanted.sort()
-    assert names == wanted && count_notes(notes) == 3
 }
 
 test "an upload that can't look up the old object leaves nothing behind" {
@@ -348,17 +340,27 @@ test "short waits do not keep a reader from starting over on a slow server" {
 
 // Hostile peers
 
-test "a pin counts only if the server gave it" {
-    let m = Msg { subject: "a", reply: "$$JS.ACK.x", headers: [Header { name: "Nats-Pin-Id", value: "forged" }, Header { name: "nats-pin-id", value: "real" }], status: 0, description: "", payload: [], sid: 1 }
+/// What the reader takes for its pin after a message with these headers.
+priv fn pin_after(block: str) -> Option<str> fails { Error } {
+    let .Some((.Message(m), _)) = parse_frame(std.bytes.of_str("HMSG a 1 $$JS.ACK.x ${block.len()} ${block.len() + 1}\r\n${block}x\r\n"), 0)? else { fail .Protocol("no message") }
     assert pin_of(m, PriorityOptions {}) is .None
-    assert pin_of(m, PriorityOptions { group: "g" }) == .Some("real")
+    pin_of(m, PriorityOptions { group: "g" })
+}
+
+test "a pin counts only if the server gave it" {
+    let real = "Nats-Pin-Id: real\r\n\r\n"
+    let forged = "Nats-Pin-Id: forged\r\n"
+    assert pin_after("NATS/1.0\r\n$forged$real")? == .Some("real")
+    // The server cuts off two bytes and goes on right there, wherever that is.
+    for start in ["NATS/1.0\r\n${forged}X: ab", "NATS/1.0\r\nNats-Pin-Id: ", "NATS/1.0\r\n${forged}ab", "NATS/1.0", "XXXX\r\n", "XX", ""] {
+        assert pin_after("$start$real")? == .Some("real")
+    }
+    // Nothing that would break or bloat our next request.
+    for bad in ["a b", "a\u{1}b", "a\"b", "a\\b", std.text.from_utf8_lossy(Vec.filled<u8>(60_000, 'x'))] {
+        assert pin_after("NATS/1.0\r\nNats-Pin-Id: $bad\r\n\r\n")? is .None
+    }
     let refused = Msg { subject: "a", reply: "", headers: [], status: 400, description: "Bad Request - Not a Pinned Client Priority consumer", payload: [], sid: 1 }
     assert read_note(refused) == .PinRefused
-    // The server cuts off two bytes and goes on right there if the last line has no end.
-    for (name, value) in [("X", "abNats-Pin-Id: real"), ("Nats-Pin-Id", "Nats-Pin-Id: real"), ("abNats-Pin-Id", "real")] {
-        let cut = Msg { subject: "a", reply: "$$JS.ACK.x", headers: [Header { name: "Nats-Pin-Id", value: "forged" }, Header { name: name.clone(), value: value.clone() }], status: 0, description: "", payload: [], sid: 1 }
-        assert pin_of(cut, PriorityOptions { group: "g" }) == .Some("real")
-    }
 }
 
 test "tasks keep the newest pin" {
@@ -442,6 +444,36 @@ test "tiny headers count for the memory they take" {
             assert sub.len() == 1 && sub.dropped() == 4
             assert sub.try_next() is .Some(_)
             assert sub.meter.with { m => m.pending_bytes.load(.Relaxed) } == 0
+        } }?
+    }
+}
+
+test "a single message fits whatever the limit for unread bytes" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a", SubscribeOptions { max_pending_bytes: 5 })?
+            defer c.unsubscribe(move sub)
+            for _ in 0..2 { std.sys.Net.send(far, "MSG a ${sid_of(sub.key)} 5\r\n12345\r\n")? }
+            let _ = turn(mut io, mut near, c)?
+            assert sub.len() == 1 && sub.dropped() == 1
+        } }?
+    }
+}
+
+test "long subjects count as unread bytes" {
+    provide { SimNet } {
+        with_sim(HELLO, Config {}) { c, mut io, mut near, far => {
+            let sub = c.subscribe("a.*", SubscribeOptions { max_pending_bytes: 1_000 })?
+            defer c.unsubscribe(move sub)
+            let long = std.text.from_utf8_lossy(Vec.filled<u8>(400, 'x'))
+            for line in ["MSG a.$long ${sid_of(sub.key)} 0", "MSG a.b ${sid_of(sub.key)} $long 0"] {
+                for _ in 0..4 { std.sys.Net.send(far, "$line\r\n\r\n")? }
+                let before = sub.dropped()
+                let _ = turn(mut io, mut near, c)?
+                assert sub.len() == 2 && sub.dropped() == before + 2
+                while sub.try_next() is .Some(_) {}
+                assert sub.meter.with { m => m.pending_bytes.load(.Relaxed) } == 0
+            }
         } }?
     }
 }
@@ -592,6 +624,52 @@ test "callers with and without a time limit take turns" {
     } }
 }
 
+/// A slow connection: only now and then the queue is sent, all of it at once.
+priv fn slow_link(c: Conn, end: u64) needs { std.sys.Clock } {
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(200))
+        c.state.with { mut st => st.tx.clear() }
+        let _ = c.room.try_send(())
+    }
+}
+
+/// How many small requests got into the queue in time, and how many did not.
+priv fn squeezed_in(c: Conn, end: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let (good, late) = (0u64, 0u64)
+    while std.sys.Clock.now() < end {
+        match move (try begin_request(c, "b", "", [], 1_000_000_000)) {
+            .Ok((p, _)) => {
+                c.abandon_request(move p)
+                good += 1
+            }
+            .Err(_) => late += 1,
+        }
+    }
+    (good, late)
+}
+
+test "large messages on a slow connection leave room for requests" {
+    provide { std.tasks.PoolTasks } { provide { SimNet } { provide { std.sys.Clock.Live } {
+        with_sim("INFO {\"version\":\"test\",\"max_payload\":100000,\"headers\":true}\r\nPONG\r\n", Config { max_queued_bytes: 1_000 }) { c, mut _io, _near, _far => {
+            let end = std.sys.Clock.now() + 2_500_000_000
+            let data = Vec.filled<u8>(1_000, 'x')
+            let (_, got, sent) = all {
+                slow_link(c, end + 1_500_000_000),
+                squeezed_in(c, end),
+                {
+                    let n: u64 = 0
+                    while std.sys.Clock.now() < end {
+                        c.publish("a", data) ?? ()
+                        n += 1
+                    }
+                    n
+                },
+            }
+            assert got.0 >= 5 && got.1 == 0 && sent >= 5
+        } }?
+    } } }
+}
+
 test "a flush after a lost connection is not ended by an earlier one" {
     provide { SimNet } {
         with_sim(HELLO, Config {}) { c, mut io, mut _near, _far => {
@@ -728,4 +806,18 @@ test "a compressed WebSocket message can be larger than any NATS message" {
     w.raw_in.push_bytes(small)
     open_frames(mut w, mut into)?
     assert into.len() == MAX_MESSAGE + 10_000_000
+}
+
+test "a small compressed WebSocket message can't take any amount of memory" {
+    for (limit, fits) in [(1_000_000u64, true), (999_999, false)] {
+        let w = new_web(ZEROS, true, limit)
+        let into = std.bytes.Bytes.new()
+        let small = std.compress.deflate.deflate_level(Vec.filled<u8>(1_000_000, 'x'), 1)
+        small.push(0)
+        w.raw_in.push_bytes([0xc2, 127])
+        w.raw_in.push_u64_be(small.len())
+        w.raw_in.push_bytes(small)
+        assert (try open_frames(mut w, mut into)).is_ok() == fits && (fits || into.len() == 0)
+    }
+    assert MAX_COMPRESSED == 2 * MAX_MESSAGE
 }
