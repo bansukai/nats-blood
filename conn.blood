@@ -152,7 +152,7 @@ priv fn enqueue(c: Conn, write: (mut State) -> Result<(), Error> from { write })
                 .Err(err.clone())
             } else if st.stopping {
                 .Err(.Closed)
-            } else if st.tx.len() >= c.max_queued {
+            } else if st.tx.len() >= c.max_queued && !st.tx.is_empty() {
                 if st.online { .Ok(false) } else { .Err(.Disconnected) }
             } else {
                 let idle = st.tx.is_empty()
@@ -274,9 +274,11 @@ priv fn drain_routes(c: Conn, keys: Vec<std.SlotMap.Key<Route>>, timeout: std.ti
         for key in keys { if st.routes.contains(key) { encode_unsub(mut st.tx, sid_of(key), 0) } }
         .Ok(())
     } }?
-    // Everything sent before the server saw this has arrived when it answers.
-    c.flush(timeout)?
+    // Everything sent before the server saw this has arrived when it answers. Without an answer the
+    // subscriptions end all the same, as nothing more will come.
+    let flushed = try c.flush(timeout)
     remove_routes(c, keys)
+    flushed?
 }
 
 priv fn end_route(move route: Route) {
@@ -361,7 +363,8 @@ pub fn Conn.rtt(c: Conn, timeout: std.time.Duration) -> std.time.Duration needs 
 
 /// Stops receiving without losing anything: the server stops sending, every message already sent
 /// is delivered, and each subscription ends once it has been read. Publishing still works, so
-/// tasks can answer what they have left.
+/// tasks can answer what they have left. If the server doesn't confirm in time, this fails, but the
+/// subscriptions end anyway.
 pub fn Conn.drain(c: Conn, timeout: std.time.Duration) fails { Error } {
     enqueue(c) { mut st => {
         if !st.online { return .Err(.Disconnected) }
@@ -369,8 +372,9 @@ pub fn Conn.drain(c: Conn, timeout: std.time.Duration) fails { Error } {
         for key in st.routes.keys_view() { encode_unsub(mut st.tx, sid_of(key), 0) }
         .Ok(())
     } }?
-    c.flush(timeout)?
+    let flushed = try c.flush(timeout)
     c.state.with { mut st => end_routes(mut st) }
+    flushed?
 }
 
 priv fn end_routes(mut st: State) {
@@ -392,7 +396,8 @@ pub struct PendingRequest {
     priv key: std.SlotMap.Key<std.sync.Sink<Msg>>,
 }
 
-/// Sends a request without waiting, so that one task can have many under way.
+/// Sends a request without waiting for the reply, so that one task can have many under way. Like
+/// [[Conn.publish]], this waits if too much is queued.
 pub fn Conn.start_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header> = []) -> PendingRequest fails { Error } {
     check_subject(subject, false)?
     begin_request(c, subject, payload, headers)?
@@ -401,9 +406,8 @@ pub fn Conn.start_request(c: Conn, subject: str, payload: [u8], headers: Vec<Hea
 /// [[Conn.start_request]] for a subject that is known to be fine.
 priv fn begin_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header>) -> PendingRequest fails { Error } {
     let answer = std.sync.Channel.new<Msg>(1)
-    let added: Result<std.SlotMap.Key<std.sync.Sink<Msg>>, Error> = c.state.with { mut st => {
-        if st.ended is .Some(err) { return .Err(err.clone()) }
-        let idle = st.tx.is_empty()
+    let added: Option<std.SlotMap.Key<std.sync.Sink<Msg>>> = .None
+    let outcome = try enqueue(c) { mut st => {
         if !st.inbox_ready {
             // All replies share one subscription.
             if st.online { encode_sub(mut st.tx, "${st.inbox}*", "", 0) }
@@ -411,22 +415,19 @@ priv fn begin_request(c: Conn, subject: str, payload: [u8], headers: Vec<Header>
         }
         let key = st.requests.insert(answer.sink())
         let queued: Result<(), Error> = try queue_publish(mut st, subject, "${st.inbox}${key.raw()}", headers, payload)
-        if idle { wake(st) }
-        match move queued {
-            .Ok(_) => .Ok(key),
-            .Err(err) => {
-                if st.requests.remove(key) is .Some(sink) { sink.release() }
-                .Err(err)
-            }
+        if queued is .Ok(_) {
+            added = .Some(key)
+        } else if st.requests.remove(key) is .Some(sink) {
+            sink.release()
         }
+        queued
     } }
-    match added {
-        .Ok(key) => PendingRequest { answer: move answer, key },
-        .Err(err) => {
-            std.sync.Channel.release(move answer)
-            fail err
-        }
+    let .Some(key) = added else {
+        std.sync.Channel.release(move answer)
+        outcome?
+        fail .Closed
     }
+    PendingRequest { answer: move answer, key }
 }
 
 /// Gives up on a request.

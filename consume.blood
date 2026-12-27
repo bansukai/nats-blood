@@ -14,6 +14,8 @@ priv enum Note {
     Alive,
     /// The pull request is finished, with this many messages and bytes not used.
     PullDone { msgs: u64, bytes: u64 },
+    /// Like `PullDone`, because the next message is larger than the bytes that were left.
+    NoFit { msgs: u64, bytes: u64 },
     /// The pull request is void; ask again.
     PullLost,
     /// Another reader has the pin.
@@ -31,7 +33,10 @@ priv fn read_note(m: Msg) -> Note {
         100 => .Alive,
         404 | 408 => pull_done(m),
         409 => {
-            if mentions(text, "maxbytes") || mentions(text, "batch completed") {
+            if mentions(text, "maxbytes") {
+                let (msgs, bytes) = left_over(m)
+                .NoFit { msgs, bytes }
+            } else if mentions(text, "batch completed") {
                 pull_done(m)
             } else if mentions(text, "consumer deleted") {
                 .Failed(.Api { code: 404, err_code: 10014, description: "consumer deleted" })
@@ -58,11 +63,16 @@ priv fn mentions(text: str, words: str) -> bool {
 }
 
 priv fn pull_done(m: Msg) -> Note {
-    .PullDone {
-        msgs: std.num.parse_u64(m.header("Nats-Pending-Messages") ?? "") ?? 0,
-        bytes: std.num.parse_u64(m.header("Nats-Pending-Bytes") ?? "") ?? 0,
-    }
+    let (msgs, bytes) = left_over(m)
+    .PullDone { msgs, bytes }
 }
+
+/// Messages and bytes that a pull request did not use.
+priv fn left_over(m: Msg) -> (u64, u64) {
+    (std.num.parse_u64(m.header("Nats-Pending-Messages") ?? "") ?? 0, std.num.parse_u64(m.header("Nats-Pending-Bytes") ?? "") ?? 0)
+}
+
+priv fn too_big() -> Error { .Api { code: 409, err_code: 0, description: "the next message is larger than max_bytes" } }
 
 // Pull requests
 
@@ -103,7 +113,7 @@ priv fn send_pull(js: JetStream, stream: str, consumer: str, inbox: str, p: Pull
 }
 
 pub struct FetchOptions {
-    /// Stop after this many bytes; zero for no limit.
+    /// Stop after this many bytes; zero for no limit. Fails if not even one message fits.
     pub max_bytes: u64 = 0,
     /// How long to wait for the batch to fill up. Zero only takes what is there already.
     pub wait: std.time.Duration = std.time.seconds(5),
@@ -153,6 +163,7 @@ priv fn fetch_step(js: JetStream, sub: Subscription, stream: str, consumer: str,
         .Data => .Msg(msg),
         .Alive => .Nothing,
         .PullDone { .. } | .PullLost | .PinLost => .End,
+        .NoFit { .. } => fail too_big(),
         .NoConsumer => fail missing_consumer(js, stream, consumer),
         .Failed(err) => fail err,
     }
@@ -182,7 +193,7 @@ priv fn missing_consumer(js: JetStream, stream: str, consumer: str) -> Error {
 pub struct ConsumeOptions {
     /// Messages to have on hand or on the way. More is faster; fewer spreads work more evenly.
     pub max_messages: u64 = 500,
-    /// Limit in bytes instead of messages; zero for none.
+    /// Limit in bytes instead of messages; zero for none. Reading fails at a message that is larger.
     pub max_bytes: u64 = 0,
     /// End after this many messages; zero for no end.
     pub stop_after: u64 = 0,
@@ -331,6 +342,12 @@ priv fn read_next(js: JetStream, mut r: Reader, deadline: u64) -> Option<Msg> ne
                 r.wanted = std.u64.saturating_sub(r.wanted, msgs)
                 r.wanted_bytes = std.u64.saturating_sub(r.wanted_bytes, bytes)
             }
+            .NoFit { msgs, bytes } => {
+                r.wanted = std.u64.saturating_sub(r.wanted, msgs)
+                r.wanted_bytes = std.u64.saturating_sub(r.wanted_bytes, bytes)
+                // It may still fit a request for the full size, but if not, asking again is no use.
+                if bytes >= r.options.max_bytes { fail too_big() }
+            }
             .PullLost => forget_pulls(mut r),
             .PinLost => {
                 r.pin = ""
@@ -379,6 +396,8 @@ pub struct Ordered {
     /// Last position seen, here and in the current consumer.
     priv stream_seq: u64,
     priv consumer_seq: u64,
+    /// Where to start over if nothing was read yet, for policies that depend on the moment.
+    priv origin: Option<u64>,
     /// Matching messages that were still to come when the first consumer was made.
     priv initial: u64,
 }
@@ -409,6 +428,7 @@ priv fn idle_ordered(js: JetStream, stream: str, options: OrderedOptions) -> Ord
         consumer: "",
         stream_seq: 0,
         consumer_seq: 0,
+        origin: .None,
         initial: 0,
     }
 }
@@ -451,12 +471,15 @@ priv fn restart(mut o: Ordered) -> u64 fails { Error } {
         start_seq: o.options.start_seq,
         start_time: o.options.start_time,
     }
-    if o.stream_seq > 0 {
+    let from: Option<u64> = if o.stream_seq > 0 { .Some(o.stream_seq + 1) } else { o.origin }
+    if from is .Some(seq) {
         config.deliver = .ByStartSequence
-        config.start_seq = o.stream_seq + 1
+        config.start_seq = seq
         config.start_time = .None
     }
     let info = o.js.create_consumer(o.stream, config)?
+    // "New" and "last" would mean something else later on.
+    if from is .None && (config.deliver == .New || config.deliver == .Last) { o.origin = .Some(info.delivered.stream_seq + 1) }
     o.consumer = info.name.clone()
     o.consumer_seq = 0
     let reading = ConsumeOptions { max_messages: o.options.max_messages, expires: o.options.expires }
@@ -483,7 +506,8 @@ priv fn ordered_until(mut o: Ordered, deadline: u64) -> Msg needs { std.sys.Cloc
             .Ok(.None) => (),
             .Err(err) => {
                 let over = o.js.conn.status() == .Closed
-                if over || err is .Timeout(_) { fail err }
+                // Requests of our own can time out as well, which is a reason to start over.
+                if over || (err is .Timeout(_) && expired(deadline)) { fail err }
             }
         }
         recover(mut o, deadline)?

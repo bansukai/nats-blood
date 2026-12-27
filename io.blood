@@ -4,6 +4,10 @@ namespace nats
 priv const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
 /// Reads per turn, so that a flood of messages can't hold up writes.
 priv const READS_PER_TURN: u64 = 16
+/// Bytes per turn after which writing pauses, so that nonstop publishing can't hold up reads.
+priv const WRITE_PER_TURN: u64 = 1_048_576
+
+priv const LONGEST_WAIT_NS: u64 = 3_600_000_000_000
 
 priv struct Io {
     poll: std.sys.Poller,
@@ -215,6 +219,11 @@ priv fn open_io(c: Conn) -> Io needs { std.sys.Poll } fails { Error } {
     }
 }
 
+/// When to look for signs of life next.
+priv fn next_check(interval: std.time.Duration) -> u64 needs { std.sys.Clock } {
+    if interval.ns > 0 { deadline_after(interval) } else { std.u64.MAX }
+}
+
 /// Prepares for a new connection.
 priv fn start_io(mut io: Io, link: Link, config: Config) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
     io.out.clear()
@@ -226,7 +235,7 @@ priv fn start_io(mut io: Io, link: Link, config: Config) needs { std.sys.Poll, s
     io.ping_interval = config.ping_interval
     io.max_pings_out = config.max_pings_out
     io.close_timeout = config.close_timeout
-    io.next_ping = deadline_after(config.ping_interval)
+    io.next_ping = next_check(config.ping_interval)
     io.seen_pongs = 0
     io.unanswered = 0
     try { std.sys.Poll.register_fd(mut io.poll, link.wire.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))? } catch {
@@ -264,7 +273,7 @@ priv fn io_turn(mut io: Io, mut w: Wire, c: Conn, max_wait: Option<u64>) -> bool
     watch_write(mut io, w.fd, !sent_all)?
     let until = std.num.min<u64>(io.next_ping, io.stop_by)
     let now = std.sys.Clock.now()
-    let wait = if until > now { until - now } else { 0 }
+    let wait = if until > now { std.num.min<u64>(until - now, LONGEST_WAIT_NS) } else { 0 }
     if max_wait is .Some(limit) { wait = std.num.min<u64>(wait, limit) }
     io.wait(wait)?
     let readable = false
@@ -290,7 +299,7 @@ priv fn discard_ready(mut io: Io, fd: std.os.Fd) -> bool needs { std.sys.Net } f
 /// checks rather than PINGs keeps many `flush` calls at once from looking like a dead server.
 priv fn keep_alive(mut io: Io, c: Conn) needs { std.sys.Clock } fails { Error } {
     if io.hung_up || !expired(io.next_ping) { return }
-    io.next_ping = deadline_after(io.ping_interval)
+    io.next_ping = next_check(io.ping_interval)
     let alive = c.state.with { mut st => {
         io.unanswered = if st.pings > st.pongs && st.pongs == io.seen_pongs { io.unanswered + 1 } else { 0 }
         io.seen_pongs = st.pongs
@@ -305,9 +314,10 @@ priv fn keep_alive(mut io: Io, c: Conn) needs { std.sys.Clock } fails { Error } 
     if !alive { fail .Stale }
 }
 
-/// Writes until everything queued is out (true) or the socket is full (false).
+/// Writes until everything queued is out (true), or the socket is full or it is time to read (false).
 priv fn send_queued(mut io: Io, mut w: Wire, c: Conn) -> bool needs { std.sys.Net } fails { Error } {
-    loop {
+    let written: u64 = 0
+    while written < WRITE_PER_TURN {
         if io.sent == io.out.len() {
             io.out.clear()
             io.sent = 0
@@ -316,10 +326,14 @@ priv fn send_queued(mut io: Io, mut w: Wire, c: Conn) -> bool needs { std.sys.Ne
             let _ = c.room.try_send(())
         }
         match wire_send(mut w, io.out, io.sent)? {
-            .Some(n) => io.sent += n,
+            .Some(n) => {
+                io.sent += n
+                written += n
+            }
             .None => return false,
         }
     }
+    false
 }
 
 priv fn watch_write(mut io: Io, fd: std.os.Fd, on: bool) needs { std.sys.Poll } fails { Error } {
@@ -376,7 +390,7 @@ priv fn handle(mut st: State, events: std.sync.Channel<Event>, move frame: Frame
         .Ok => (),
         .Err(text) => {
             // The server keeps the connection open only for these.
-            if text.starts_with("Permissions Violation") || text.starts_with("Invalid Subject") || text.starts_with("Invalid Publish Subject") {
+            if text.starts_with("Permissions Violation") || text.starts_with("Invalid Subject") || text.starts_with("Invalid Publish Subject") || mentions(text, "maximum subscriptions exceeded") {
                 let _ = events.try_send(.ServerError(text))
             } else {
                 return .Some(server_error(text))

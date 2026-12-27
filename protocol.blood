@@ -281,24 +281,30 @@ priv fn words(line: [u8]) -> Vec<(u64, u64)> {
     out
 }
 
-/// Parses a header block, returning the status code, its description and the headers.
-priv fn parse_headers(block: [u8]) -> (u64, str, Vec<Header>) fails { Error } {
-    let text = text_of(block)?
-    if !text.starts_with(HEADER_VERSION) || !text.ends_with("\r\n\r\n") {
-        fail Error.Protocol("malformed message headers")
-    }
+/// Whether `text` starts with a three-digit status.
+priv fn has_status(text: str) -> bool {
+    if text.len() < 3 { return false }
+    for i in 0..3 { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+/// Parses a header block, returning the status code, its description and the headers. Any client can
+/// send these bytes, so whatever is wrong with them is skipped or replaced, never an error.
+priv fn parse_headers(block: [u8]) -> (u64, str, Vec<Header>) {
+    let text = std.text.from_utf8_lossy(block)
+    if !text.starts_with(HEADER_VERSION) { return (0, "", []) }
     let lines = text.split("\r\n")
     let status: u64 = 0
     let first = lines[0][HEADER_VERSION.len()..].trim()
     let description: str = ""
-    if first.len() >= 3 {
+    if has_status(first) {
         status = std.num.parse_u64(first[0..3]) ?? 0
         description = first[3..].trim()
     }
     let headers: Vec<Header> = []
     for i in 1..lines.len() {
-        if lines[i].len() == 0 { continue }
-        let colon = lines[i].find(":") catch { _ => fail Error.Protocol("header has no colon") }
+        let colon = lines[i].find(":") ?? 0
+        if colon == 0 { continue }
         headers.push(Header { name: lines[i][0..colon].clone(), value: lines[i][colon + 1..].trim() })
     }
     (status, description, headers)
@@ -322,14 +328,15 @@ priv fn parse_message(buf: [u8], line: [u8], w: Vec<(u64, u64)>, body: u64, has_
     let description: str = ""
     let headers: Vec<Header> = []
     if has_headers {
-        let (code, text, parsed) = parse_headers(buf[body..body + head])?
+        let (code, text, parsed) = parse_headers(buf[body..body + head])
         status = code
         description = text
         headers = parsed
     }
     let msg = Msg {
-        subject: text_of(line[w[1].0..w[1].1])?,
-        reply: if n == 4 + sizes { text_of(line[w[3].0..w[3].1])? } else { "" },
+        // Other clients may use subjects that aren't UTF-8.
+        subject: std.text.from_utf8_lossy(line[w[1].0..w[1].1]),
+        reply: if n == 4 + sizes { std.text.from_utf8_lossy(line[w[3].0..w[3].1]) } else { "" },
         headers: move headers,
         status,
         description,

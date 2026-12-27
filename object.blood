@@ -56,6 +56,8 @@ pub struct ObjectInfo {
     pub digest: str,
     pub deleted: bool,
     pub link: Option<ObjectLink>,
+    /// The other name in a rename, which has the same data if the rename was interrupted.
+    priv twin: str = "",
 }
 
 // JSON, in the form other NATS clients use.
@@ -225,12 +227,24 @@ pub fn ObjectStore.seal(s: ObjectStore) fails { Error } {
 /// Object names may have any characters, so they are encoded in subjects.
 priv fn meta_subject(bucket: str, name: str) -> str { "$$O.$bucket.M.${std.enc.base64_str(name, .Url)}" }
 
+/// Marks descriptions that took part in a rename. The value is the other name, in base64.
+priv const TWIN_HEADER: str = "Blood-Renamed"
+
+priv fn unbase64_name(text: str) -> str {
+    let raw = std.enc.base64_decode_vec(text, .Url) ?? return ""
+    std.bytes.to_str(raw) ?? ""
+}
+
 priv fn chunk_subject(bucket: str, id: str) -> str { "$$O.$bucket.C.$id" }
 
 priv fn find_object(js: JetStream, bucket: str, name: str) -> Option<ObjectInfo> fails { Error } {
     if name.len() == 0 { fail .Invalid("object name is empty") }
     match move (try js.get_msg("OBJ_$bucket", .LastOf(meta_subject(bucket, name)), true)) {
-        .Ok(m) => .Some(read_object(m.payload, m.time)?),
+        .Ok(m) => {
+            let info = read_object(m.payload, m.time)?
+            if find_header(m.headers, TWIN_HEADER) is .Some(twin) { info.twin = unbase64_name(twin) }
+            .Some(info)
+        }
         .Err(err) => {
             if err is .Api { err_code: 10037, .. } { return .None }
             fail err
@@ -257,6 +271,7 @@ pub fn ObjectStore.info(s: ObjectStore, name: str, deleted: bool = false) -> Obj
 /// Replaces what the store says about an object. Returns when that happened.
 priv fn save_object(js: JetStream, info: ObjectInfo) needs { std.sys.Clock } fails { Error } {
     let options = StoreOptions { headers: [Header { name: "Nats-Rollup", value: "sub" }] }
+    if info.twin.len() > 0 { options.headers.push(Header { name: TWIN_HEADER, value: std.enc.base64_str(info.twin, .Url) }) }
     let _ = js.publish(meta_subject(info.bucket, info.meta.name), object_json(info), options)?
 }
 
@@ -264,21 +279,40 @@ priv fn purge_chunks(js: JetStream, bucket: str, id: str) fails { Error } {
     let _ = js.purge_stream("OBJ_$bucket", PurgeOptions { subject: chunk_subject(bucket, id) })?
 }
 
+/// Whether an interrupted rename left the data of `info` under another name too.
+priv fn has_twin(js: JetStream, info: ObjectInfo) -> bool fails { Error } {
+    if info.twin.len() == 0 { return false }
+    let .Some(other) = find_object(js, info.bucket, info.twin)? else { return false }
+    !other.deleted && other.id == info.id
+}
+
 /// Deletes an object.
 pub fn ObjectStore.delete(s: ObjectStore, name: str) needs { std.sys.Clock } fails { Error } {
     let info = s.info(name, true)?
+    let shared = has_twin(s.js, info)?
     info.deleted = true
     info.size = 0
     info.chunks = 0
     info.digest = ""
     save_object(s.js, info)?
-    purge_chunks(s.js, s.bucket, info.id)?
+    if !shared { purge_chunks(s.js, s.bucket, info.id)? }
 }
 
-/// Changes name, description, headers and metadata of an object, not its data.
+/// Changes name, description, headers and metadata of an object, not its data. If renaming fails
+/// half way, the object may have both names; calling this again finishes it.
 pub fn ObjectStore.update_meta(s: ObjectStore, name: str, meta: ObjectMeta) needs { std.sys.Clock } fails { Error } {
     let info = s.info(name)?
-    if meta.name != name { check_free(s, meta.name, false)? }
+    if meta.name != name {
+        if has_twin(s.js, info)? {
+            if info.twin != meta.name { fail .Invalid("an earlier rename of this object is not finished") }
+        } else {
+            check_free(s, meta.name, false)?
+            // Whoever finds this name after a failure can tell that the data may be shared.
+            info.twin = meta.name.clone()
+            save_object(s.js, info)?
+        }
+        info.twin = name.clone()
+    }
     let chunk_size = info.meta.chunk_size
     info.meta = ObjectMeta { chunk_size, name: meta.name.clone(), description: meta.description.clone(), headers: meta.headers.clone(), metadata: meta.metadata.clone() }
     save_object(s.js, info)?
@@ -332,8 +366,8 @@ priv fn new_object(s: ObjectStore, meta: ObjectMeta) -> ObjectInfo needs { std.s
 pub struct Upload {
     priv js: view JetStream,
     priv info: ObjectInfo,
-    /// The data this replaces.
-    priv old: str,
+    /// The object this replaces.
+    priv old: Option<ObjectInfo>,
     priv hash: std.crypto.Sha256,
     priv part: std.bytes.Bytes,
     priv pending: Vec<PendingRequest>,
@@ -342,8 +376,7 @@ pub struct Upload {
 /// Begins to write an object. It appears, or replaces an older one, only when finished.
 pub fn ObjectStore.start_put(s: ObjectStore, meta: ObjectMeta) -> Upload from { s } needs { std.sys.Clock } fails { Error } {
     if meta.chunk_size == 0 { fail .Invalid("chunk_size must be at least 1") }
-    let old: str = ""
-    if find_object(s.js, s.bucket, meta.name)? is .Some(info) { if !info.deleted { old = info.id.clone() } }
+    let old = find_object(s.js, s.bucket, meta.name)?
     Upload { js: s.js, info: new_object(s, meta), old, hash: std.crypto.Sha256.new(), part: std.bytes.Bytes.new(), pending: [] }
 }
 
@@ -369,25 +402,56 @@ priv fn send_part(mut u: Upload) fails { Error } {
     u.part.clear()
 }
 
-/// Makes the object visible.
+/// Makes the object visible. If this fails with something like `Timeout`, the new object may still
+/// appear, and its data stays in the store.
 pub fn Upload.finish(move u: Upload) -> ObjectInfo needs { std.sys.Clock } fails { Error } {
     if finish_parts(mut u) is .Some(err) {
         u.abort()
         fail err
     }
+    if (try save_object(u.js, u.info)) is .Err(err) {
+        if was_refused(err) {
+            u.abort()
+            fail err.clone()
+        }
+        // It may have been stored, or may be yet. Then the data has to stay.
+        if !is_stored(u) {
+            let Upload { js, pending, .. } = move u
+            js.abandon_publishes(move pending)
+            fail err.clone()
+        }
+    }
     let Upload { js, info, old, pending, .. } = move u
     js.abandon_publishes(move pending)
-    // Nobody can reach the old data any more, so it is only wasted space if this fails.
-    if old.len() > 0 { if (try purge_chunks(js, info.bucket, old)) is .Err(_) { return info } }
+    if (try drop_old_data(js, old)) is .Err(_) { return info }
     info
 }
 
-priv fn finish_parts(mut u: Upload) -> Option<Error> needs { std.sys.Clock } {
+/// Whether an error means that a message was certainly not stored.
+priv fn was_refused(err: Error) -> bool {
+    match err {
+        .Api { .. } | .NoResponders | .Invalid(_) | .PayloadTooLarge { .. } | .Unsupported(_) => true,
+        _ => false,
+    }
+}
+
+priv fn is_stored(u: Upload) -> bool {
+    let found = try find_object(u.js, u.info.bucket, u.info.meta.name)
+    if found is .Ok(.Some(info)) { info.id == u.info.id && !info.deleted } else { false }
+}
+
+/// Nobody can reach replaced data any more, so it is only wasted space if this fails.
+priv fn drop_old_data(js: JetStream, old: Option<ObjectInfo>) fails { Error } {
+    let .Some(info) = old else { return }
+    if !info.deleted && !has_twin(js, info)? { purge_chunks(js, info.bucket, info.id)? }
+}
+
+/// Stores the last of the data.
+priv fn finish_parts(mut u: Upload) -> Option<Error> {
     let outcome: Result<(), Error> = try {
         if u.part.len() > 0 { send_part(mut u)? }
         let _ = u.js.finish_publishes(std.mem.replace(mut u.pending, []))?
         u.info.digest = "SHA-256=${std.enc.base64_str(u.hash.finish(), .Url)}"
-        save_object(u.js, u.info)?
     }
     outcome.err()
 }
@@ -455,6 +519,8 @@ pub struct Download {
     priv hash: std.crypto.Sha256,
     priv chunks: u64,
     priv size: u64,
+    /// Whether the data was fine, once all of it has been read.
+    priv intact: Option<bool>,
 }
 
 /// Begins to read an object, following links.
@@ -470,7 +536,7 @@ pub fn ObjectStore.open(s: ObjectStore, name: str) -> Download from { s } fails 
     let options = OrderedOptions { filter_subjects: [chunk_subject(info.bucket, info.id)], max_messages: UPLOAD_WINDOW }
     let stream = "OBJ_${info.bucket}"
     let reader = if info.chunks == 0 { idle_ordered(s.js, stream, options) } else { s.js.ordered(stream, options)? }
-    Download { js: s.js, info, reader: move reader, hash: std.crypto.Sha256.new(), chunks: 0, size: 0 }
+    Download { js: s.js, info, reader: move reader, hash: std.crypto.Sha256.new(), chunks: 0, size: 0, intact: .None }
 }
 
 /// The object being read; for a link, the one it leads to.
@@ -480,8 +546,11 @@ pub fn Download.info(d: Download) -> ObjectInfo { d.info.clone() }
 /// on it before the end.
 pub fn Download.read(mut d: Download) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
     if d.chunks == d.info.chunks {
-        let digest = "SHA-256=${std.enc.base64_str(d.hash.finish(), .Url)}"
-        if d.size != d.info.size || (d.info.chunks > 0 && !same_digest(digest, d.info.digest)) { fail .Protocol("object is damaged") }
+        if d.intact is .None {
+            let digest = "SHA-256=${std.enc.base64_str(d.hash.finish(), .Url)}"
+            d.intact = .Some(d.size == d.info.size && (d.info.chunks == 0 || same_digest(digest, d.info.digest)))
+        }
+        if d.intact != .Some(true) { fail .Protocol("object is damaged") }
         return .None
     }
     if d.reader.initial_pending() < d.info.chunks { fail .Protocol("object is incomplete") }

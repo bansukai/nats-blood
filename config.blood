@@ -42,7 +42,7 @@ pub struct Config {
     pub echo: bool = true,
     /// Limit for connecting to and logging in to one server.
     pub connect_timeout: std.time.Duration = std.time.seconds(5),
-    /// How often to check that the server is still there.
+    /// How often to check that the server is still there; zero for never.
     pub ping_interval: std.time.Duration = std.time.seconds(120),
     /// Unanswered PINGs allowed before the connection counts as dead.
     pub max_pings_out: u64 = 2,
@@ -61,7 +61,8 @@ pub struct Config {
     pub shuffle_servers: bool = true,
     /// Also use cluster members that the server tells us about.
     pub discover_servers: bool = true,
-    /// Limit for queued data. Publishing waits for room while connected and fails while not.
+    /// Limit for queued data, where one message always fits. Publishing and requests wait for room
+    /// while connected and fail while not.
     pub max_queued_bytes: u64 = 8_388_608,
 }
 

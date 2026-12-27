@@ -616,7 +616,7 @@ pub fn JetStream.get_msg(js: JetStream, stream: str, pick: Pick, direct: bool = 
     let .Some(m) = doc.root().get("message") else { fail .Protocol("reply has no message") }
     let headers: Vec<Header> = []
     let block = unbase64(get_str(m, "hdrs"))?
-    if block.len() > 0 { headers = parse_headers(block)?.2 }
+    if block.len() > 0 { headers = parse_headers(block).2 }
     StoredMsg {
         subject: get_str(m, "subject"),
         seq: get_u64(m, "seq"),

@@ -101,7 +101,7 @@ test "malformed frames are refused" {
         "NOPE\r\n", "\r\n", "PING\n", "INFO nope\r\n",
         "MSG a 1\r\n", "MSG a 1 x\r\n", "MSG a 1 -1\r\n", "MSG a 1 99999999999999999999999\r\n",
         "MSG a 1 18446744073709551615\r\n", "MSG a 1 2\r\nhixx",
-        "HMSG a 1 9 2\r\nhi\r\n", "HMSG a 1 2 2\r\nhi\r\n",
+        "HMSG a 1 9 2\r\nhi\r\n",
     ] { assert frame_error(s) }
 }
 

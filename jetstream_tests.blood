@@ -91,7 +91,7 @@ test "ack subjects of all server versions" {
 test "status messages" {
     assert read_note(status(0, "")) == .Data
     assert read_note(status(100, "Idle Heartbeat")) == .Alive
-    assert read_note(status(409, "Message Size Exceeds MaxBytes")) == .PullDone { msgs: 0, bytes: 0 }
+    assert read_note(status(409, "Message Size Exceeds MaxBytes")) == .NoFit { msgs: 0, bytes: 0 }
     assert read_note(status(409, "Leadership Change")) == .PullLost
     assert read_note(status(423, "Nats-Wrong-Pin-Id")) == .PinLost
     assert read_note(status(503, "")) == .NoConsumer

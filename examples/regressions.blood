@@ -1,0 +1,273 @@
+/// Checks faults found in review against a real server; `regressions.sh` runs them all:
+/// `blood run examples.regressions.main -- URL CHECK [URL2]`. Creates and deletes streams `BLOOD_F...`.
+namespace examples.regressions
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+
+priv fn verdict(broken: bool, text: str) needs { std.sys.Stdio } { say("${if broken { "FAILED" } else { "ok" }}: $text") }
+
+priv fn ms(n: i64) -> std.time.Duration { std.time.millis(n) }
+
+priv fn fresh(js: nats.JetStream, name: str) fails { nats.Error } {
+    let gone = try js.delete_stream(name)
+    if gone is .Err(err) { if !err.is_not_found() { fail err.clone() } }
+    let _ = js.create_stream(nats.StreamConfig { name: name.clone(), subjects: ["$name.>"], storage: .Memory })?
+}
+
+/// Loses the consumer before the first message, then stores one.
+priv fn ordered_new(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let js = c.jetstream()
+    fresh(js, "BLOOD_F1")?
+    let o = js.ordered("BLOOD_F1", nats.OrderedOptions { deliver: .New })?
+    let outcome: Result<str, nats.Error> = try {
+        for name in js.consumer_names("BLOOD_F1")? { js.delete_consumer("BLOOD_F1", name)? }
+        let _ = js.publish("BLOOD_F1.a", "first")?
+        let early = try o.next_timeout(std.time.seconds(4))
+        let _ = js.publish("BLOOD_F1.a", "second")?
+        let later = o.next_timeout(std.time.seconds(4))?.text() ?? ""
+        if early is .Ok(m) { "got '${m.text() ?? ""}', then '$later'" } else { "missed 'first', then got '$later'" }
+    }
+    o.stop()
+    js.delete_stream("BLOOD_F1")?
+    let text = outcome?
+    verdict(text != "got 'first', then 'second'", "ordered reader from .New: $text")
+}
+
+priv fn max_bytes(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let js = c.jetstream()
+    fresh(js, "BLOOD_F2")?
+    let _ = js.publish("BLOOD_F2.a", Vec.filled<u8>(5_000, 'x'))?
+    let _ = js.create_consumer("BLOOD_F2", nats.ConsumerConfig { name: "c", durable: true })?
+    let reading = js.consume("BLOOD_F2", "c", nats.ConsumeOptions { max_bytes: 1_000 })?
+    let before = c.stats().out_msgs
+    let got = try reading.next_timeout(std.time.seconds(2))
+    let pulls = c.stats().out_msgs - before
+    reading.stop()
+    let batch = try js.fetch("BLOOD_F2", "c", 1, nats.FetchOptions { max_bytes: 1_000 })
+    js.delete_stream("BLOOD_F2")?
+    let why = if batch is .Err(err) { "$err" } else { "no error" }
+    let how = if got is .Err(err) { "$err" } else { "a message" }
+    verdict(pulls > 5 || !how.contains("larger than max_bytes") || !why.contains("larger than max_bytes"), "$pulls pull requests for a message that is too big, ending in $how; fetch: $why")
+}
+
+priv fn refuse(c: nats.Conn) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let config = nats.ServiceConfig { name: "findings", version: "1.0.0", endpoints: [nats.Endpoint { name: "refuse" }] }
+    let told: Result<str, nats.Error> = c.serve(config) { s => {
+        let (worker, asker) = all { refuse_one(s), try c.request("refuse", "", std.time.seconds(1)) }
+        let got = if asker is .Err(err) { "$err" } else if asker is .Ok(m) { "${m.service_error() ?? ("", "no error")}" } else { "" }
+        let r: Result<str, nats.Error> = .Ok("refuse returned $worker; the requester got $got")
+        r
+    } }?
+    let text = told?
+    verdict(!text.contains("first line second line"), text)
+}
+
+priv fn refuse_one(s: nats.Service) -> str needs { std.sys.Clock } {
+    let .Some(r) = s.next() else { return "nothing" }
+    let sent = try s.refuse(move r, "500", "first line\nsecond line")
+    if sent is .Err(err) { "$err" } else { "success" }
+}
+
+/// Prints what happens to a connection that listens on `odd`.
+priv fn listen(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let sub = c.subscribe("odd")?
+    defer c.unsubscribe(move sub)
+    c.flush(std.time.seconds(2))?
+    say("listening")
+    let got = try sub.next_timeout(std.time.seconds(4))
+    std.sys.Clock.sleep(ms(300))
+    let what = if got is .Err(err) { "$err" } else { "the message" }
+    let events: Vec<str> = []
+    while c.try_next_event() is .Some(e) { events.push("$e") }
+    verdict(c.status() == .Closed, "reading gave $what, connection is ${c.status()}, events: ${std.text.join(events, "; ")}")
+}
+
+priv fn settle(c: nats.Conn, wait: i64, what: str) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Clock.sleep(ms(wait))
+    let first: str = "none"
+    if c.try_next_event() is .Some(e) { first = "$e" }
+    verdict(c.stats().reconnects > 0, "$what: ${c.stats().reconnects} reconnects in $wait ms, first event $first")
+}
+
+priv fn sub_limit(c: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let subs: Vec<nats.Subscription> = []
+    let made: Result<(), nats.Error> = try { for i in 0..11 { subs.push(c.subscribe("s$i")?) } }
+    settle(c, 3_000, "11 subscriptions with a limit of 10")
+    for s in move subs { c.unsubscribe(move s) }
+    made?
+}
+
+/// `c` may not purge, which stands for a connection that breaks half way through the rename.
+priv fn rename(c: nats.Conn, admin: nats.Conn) needs { std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let ajs = admin.jetstream()
+    let full = ajs.create_object_store(nats.ObjectStoreConfig { bucket: "blood_f" })?
+    let _ = full.put("a", "precious")?
+    let _ = full.put("c", "kept")?
+    let js = c.jetstream(nats.JetStreamOptions { timeout: std.time.seconds(1) })
+    let limited = js.object_store("blood_f")?
+    let broken = try limited.update_meta("a", nats.ObjectMeta { name: "b" })
+    let second = try limited.update_meta("c", nats.ObjectMeta { name: "d" })
+    let names = [i.meta.name.clone() for i in full.list()?]
+    // One is renamed again, of the other the old name is deleted.
+    let again = try full.update_meta("a", nats.ObjectMeta { name: "b" })
+    full.delete("c")?
+    let b = text_of(try full.get("b"))
+    let d = text_of(try full.get("d"))
+    let after = [i.meta.name.clone() for i in full.list()?]
+    let stopped = broken is .Err(_) && second is .Err(_)
+    ajs.delete_object_store("blood_f")?
+    let retry = if again is .Err(err) { "$err" } else { "success" }
+    verdict(!stopped || b != "precious" || d != "kept" || after.len() != 2, "interrupted renames left $names; retry: $retry; now $after with '$b' and '$d'")
+}
+
+priv fn text_of(got: Result<Vec<u8>, nats.Error>) -> str {
+    match got {
+        .Ok(data) => std.bytes.to_str(data) ?? "(not text)",
+        .Err(err) => "$err",
+    }
+}
+
+// Nonstop publishing
+
+/// How late messages from another connection arrive while this one is flooded.
+priv fn starve(c: nats.Conn, other: nats.Conn, size: u64) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let sub = c.subscribe("tick")?
+    defer c.unsubscribe(move sub)
+    c.flush(std.time.seconds(2))?
+    let calm = lateness(c, other, sub, 0, size)?
+    let busy = lateness(c, other, sub, 8, size)?
+    verdict(busy.1 > 500 || busy.2 > 0, "ticks received, worst delay in ms, ticks missing: calm $calm, with 8 publishers of $size bytes $busy, ${c.stats().out_msgs} sent; status ${c.status()}, ${c.stats().reconnects} reconnects")
+}
+
+priv fn lateness(c: nats.Conn, other: nats.Conn, sub: nats.Subscription, publishers: u64, size: u64) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Clock } fails { nats.Error } {
+    let end = std.sys.Clock.now() + 4_000_000_000
+    let (_, _, sent, got) = all { flood_four(c, end, publishers, size)?, flood_four(c, end, publishers, size)?, ticks(other, end)?, watch(sub, end)? }
+    (got.0, got.1, sent - got.0)
+}
+
+priv fn flood_four(c: nats.Conn, end: u64, publishers: u64, size: u64) needs { std.tasks.Tasks, std.sys.Clock } fails { nats.Error } {
+    let on = publishers > 0
+    let _ = all { flood(c, end, on, size)?, flood(c, end, on, size)?, flood(c, end, on, size)?, flood(c, end, on, size)? }
+}
+
+priv fn flood(c: nats.Conn, end: u64, on: bool, size: u64) needs { std.sys.Clock } fails { nats.Error } {
+    let data: Vec<u8> = Vec.filled(size, 0)
+    while on && std.sys.Clock.now() < end { for _ in 0..100 { c.publish("flood", data)? } }
+}
+
+priv fn ticks(c: nats.Conn, end: u64) -> u64 needs { std.sys.Clock } fails { nats.Error } {
+    let n: u64 = 0
+    while std.sys.Clock.now() < end {
+        c.publish("tick", "${std.sys.Clock.now()}")?
+        n += 1
+        std.sys.Clock.sleep(ms(10))
+    }
+    n
+}
+
+priv fn watch(sub: nats.Subscription, end: u64) -> (u64, u64) needs { std.sys.Clock } fails { nats.Error } {
+    let n: u64 = 0
+    let worst: u64 = 0
+    while std.sys.Clock.now() < end + 1_000_000_000 {
+        let got: Result<nats.Msg, nats.Error> = try sub.next_timeout(ms(100))
+        if got is .Err(.SubscriptionEnded) { fail .SubscriptionEnded }
+        let .Ok(m) = got else { continue }
+        let sent = std.num.parse_u64(m.text() ?? "") ?? 0
+        worst = std.num.max<u64>(worst, (std.sys.Clock.now() - sent) / 1_000_000)
+        n += 1
+    }
+    (n, worst)
+}
+
+// Endpoints added under load
+
+priv const ROUNDS: u64 = 400
+
+priv struct Shared4 { round: std.sync.Atomic<u64>, done: std.sync.Atomic<bool> }
+
+priv fn endpoints(c: nats.Conn, other: nats.Conn) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    let before = race(c, other, true)?
+    let during = race(c, other, false)?
+    verdict(during > 0, "requests without an answer over $ROUNDS new endpoints: $before when added in advance, $during when asked at once")
+}
+
+priv fn race(c: nats.Conn, other: nats.Conn, early: bool) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { nats.Error } {
+    let go = Shared4 { round: std.sync.Atomic.new(0), done: std.sync.Atomic.new(false) }
+    let config = nats.ServiceConfig { name: "race", version: "1.0.0" }
+    let r: Result<u64, nats.Error> = c.serve(config) { s => {
+        let (_, _, _, _, a, b, x, y, added) = all {
+            answer(s), answer(s), look(s, go), look(s, go),
+            ask(other, go), ask(other, go), ask(other, go), ask(other, go),
+            add(s, go, early),
+        }
+        let out: Result<u64, nats.Error> = if added is .Err(err) { .Err(err.clone()) } else { .Ok(a + b + x + y) }
+        out
+    } }?
+    r?
+}
+
+priv fn add(s: nats.Service, go: Shared4, early: bool) -> Result<(), nats.Error> needs { std.sys.Clock } {
+    let r: Result<(), nats.Error> = try {
+        if early { for i in 1..=ROUNDS { s.add_endpoint(nats.Endpoint { name: "e$i" })? } }
+        for i in 1..=ROUNDS {
+            go.round.store(i, .SeqCst)
+            std.sys.Clock.sleep(ms(5))
+            if !early { s.add_endpoint(nats.Endpoint { name: "e$i" })? }
+            std.sys.Clock.sleep(ms(10))
+        }
+    }
+    go.done.store(true, .SeqCst)
+    std.sys.Clock.sleep(ms(1_500))
+    let stopped = try s.stop()
+    if r is .Err(_) { r } else { stopped }
+}
+
+priv fn answer(s: nats.Service) needs { std.sys.Clock } { while s.next() is .Some(r) { if (try s.respond(move r, "")) is .Err(_) { return } } }
+
+/// Reads statistics, as monitoring does.
+priv fn look(s: nats.Service, go: Shared4) { while !go.done.load(.SeqCst) { let _ = s.stats() } }
+
+/// Asks the newest endpoint all the time. Returns how many requests got no answer.
+priv fn ask(c: nats.Conn, go: Shared4) -> u64 {
+    let lost: u64 = 0
+    while !go.done.load(.SeqCst) {
+        let i = go.round.load(.SeqCst)
+        if i > 0 && (try c.request("e$i", "", std.time.seconds(1))) is .Err(.Timeout(_)) { lost += 1 }
+    }
+    lost
+}
+
+priv fn run(a: nats.Conn, b: nats.Conn, check: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { nats.Error } {
+    match check {
+        "ordered-new" => ordered_new(a)?,
+        "max-bytes" => max_bytes(a)?,
+        "refuse" => refuse(a)?,
+        "listen" => listen(a)?,
+        "sub-limit" => sub_limit(a)?,
+        "ping-zero" => settle(a, 2_000, "ping_interval of zero"),
+        "starve" => starve(a, b, 16)?,
+        "starve-1k" => starve(a, b, 1_000)?,
+        "starve-64k" => starve(a, b, 65_536)?,
+        "endpoints" => endpoints(a, b)?,
+        "rename" => rename(a, b)?,
+        _ => fail .Invalid("unknown check"),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { nats.Error, std.sys.IoError, std.Malformed } {
+    let (config, rest) = examples.settings()?
+    let check: str = if rest.len() > 0 { rest[0].clone() } else { "" }
+    let second: nats.Config = if rest.len() > 1 { nats.Config.from_url(rest[1])? } else { nats.Config { servers: config.servers.clone() } }
+    if check == "ping-zero" { config.ping_interval = std.time.seconds(0) }
+    if check == "ping-zero" || check == "sub-limit" { config.reconnect_wait = ms(50) }
+    let done: Result<Result<Result<(), nats.Error>, nats.Error>, nats.Error> = provide { std.tasks.PoolTasks } {
+        try nats.connect(config) { a => try nats.connect(second) { b => try run(a, b, check) } }
+    }
+    match done {
+        .Ok(.Ok(.Ok(_))) => 0,
+        .Ok(.Ok(.Err(err))) | .Ok(.Err(err)) | .Err(err) => {
+            say("$check: ended with $err")
+            1
+        }
+    }
+}

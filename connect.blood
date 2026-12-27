@@ -49,7 +49,7 @@ priv fn drop_link(move link: Option<Link>) needs { std.sys.Net } {
 
 /// Tries each server once.
 priv fn first_link(mut pool: Pool, config: Config) -> Link needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let last = Error.Config("no servers given")
+    let last = Error.Closed
     for _ in 0..pool.list.len() {
         let server = pool_next(mut pool)
         match move (try open_link(server, config)) {

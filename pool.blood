@@ -22,6 +22,7 @@ priv fn random_u64() -> u64 needs { std.sys.Random } fails { Error } {
 }
 
 priv fn new_pool(config: Config) -> Pool needs { std.sys.Random } fails { Error } {
+    if config.servers.len() == 0 { fail .Config("no servers given") }
     let list = [Candidate { server: s.clone(), failures: 0, refused: false, discovered: false } for s in config.servers]
     if config.shuffle_servers {
         for i in 1..list.len() {
@@ -83,7 +84,15 @@ priv fn pool_discover(mut p: Pool, addresses: Vec<str>) {
             // Expect the same protection as from the server that told us. Certificates rarely
             // name IP addresses, so check for the name we already trust.
             let current = p.list[last].server
-            let server = Server { tls: current.tls, websocket: current.websocket, ..found.clone() }
+            // A login from the URL is meant for the whole cluster.
+            let server = Server {
+                tls: current.tls,
+                websocket: current.websocket,
+                user: current.user.clone(),
+                password: current.password.clone(),
+                token: current.token.clone(),
+                ..found.clone()
+            }
             if parse_ip(server.host) is .Some(_) {
                 server.tls_name = if current.tls_name.len() > 0 { current.tls_name.clone() } else { current.host.clone() }
             }

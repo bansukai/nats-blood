@@ -292,9 +292,14 @@ pub fn Service.add_endpoint(s: Service, e: Endpoint) fails { Error } {
         .Queue(name) => name.clone(),
         .Everyone => "",
     }
-    let key = add_route(s.conn, s.requests, s.meter, subject, SubscribeOptions { queue: queue.clone(), max_pending_bytes: s.config.max_pending_bytes })?
+    let options = SubscribeOptions { queue: queue.clone(), max_pending_bytes: s.config.max_pending_bytes }
     let stats = empty_stats(e.name, subject, queue)
-    s.endpoints.with { mut list => list.push(EndpointState { stats, metadata: e.metadata.clone(), key, data: "" }) }
+    // Requests may arrive at once. Holding the list makes whoever reads them wait for the entry.
+    let added: Result<(), Error> = s.endpoints.with { mut list => try {
+        let key = add_route(s.conn, s.requests, s.meter, subject, options)?
+        list.push(EndpointState { stats: stats.clone(), metadata: e.metadata.clone(), key, data: "" })
+    } }
+    added?
 }
 
 priv fn empty_stats(name: str, subject: str, queue: str) -> EndpointStats {
@@ -362,11 +367,15 @@ pub fn Service.respond(s: Service, move r: Request, payload: [u8], headers: Vec<
     finish_request_with(s, move r, payload, headers, "")?
 }
 
-/// Answers a request with an error. `code` is up to the service, often like an HTTP status.
+/// Headers can't have line breaks.
+priv fn one_line(text: str) -> str { text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") }
+
+/// Answers a request with an error. `code` is up to the service, often like an HTTP status. Line
+/// breaks in `description` become spaces.
 pub fn Service.refuse(s: Service, move r: Request, code: str, description: str, payload: [u8] = "", headers: Vec<Header> = []) needs { std.sys.Clock } fails { Error } {
     let all_headers = [h.clone() for h in headers]
-    all_headers.push(Header { name: "Nats-Service-Error", value: description.clone() })
-    all_headers.push(Header { name: "Nats-Service-Error-Code", value: code.clone() })
+    all_headers.push(Header { name: "Nats-Service-Error", value: one_line(description) })
+    all_headers.push(Header { name: "Nats-Service-Error-Code", value: one_line(code) })
     finish_request_with(s, move r, payload, all_headers, "$code:$description")?
 }
 
@@ -386,11 +395,14 @@ pub fn Service.send(s: Service, r: Request, payload: [u8], headers: Vec<Header> 
 pub fn Service.done(s: Service, move r: Request) needs { std.sys.Clock } { settle(s, move r, "") }
 
 /// Takes no more requests. Those that already arrived can still be read with [[Service.next]],
-/// which then returns `.None`.
+/// which then returns `.None`. If this fails, the service has stopped all the same, but requests that
+/// were on their way may be lost.
 pub fn Service.stop(s: Service, timeout: std.time.Duration = std.time.seconds(5)) fails { Error } {
     let keys = s.endpoints.with { mut list => [e.key for e in list] }
-    drain_routes(s.conn, keys, timeout)?
+    let drained = try drain_routes(s.conn, keys, timeout)
+    remove_routes(s.conn, keys)
     s.requests.close()
+    drained?
 }
 
 /// Tells this instance from others of the same service.
