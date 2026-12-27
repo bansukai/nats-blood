@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="" width="128">
+
 # NATS client for Blood
 
 A [NATS](https://nats.io) client in pure Blood: publish, subscribe, wildcards, queue groups, headers,
