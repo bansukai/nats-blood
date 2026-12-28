@@ -17,7 +17,11 @@ Blood rather than a copy of Go's. Where behaviour is unclear, nats.go and the NA
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.25 with Clang 16 or newer, and Docker for the
 checks against real servers. `blood guide` explains the language, and `blood guide std` its standard
-library.
+library. Then download the TLS package that this library uses, which is only needed once:
+
+```sh
+blood pkg fetch
+```
 
 ## Checking a change
 
